@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+outputs/
+*_siril_flow/
+*.fit
+*.fits
+*.tif
+*.tiff
+*.jpg
+.DS_Store
