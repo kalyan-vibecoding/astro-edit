@@ -2,7 +2,8 @@
 # Double-click launcher for Seestar Flow on a Mac.
 # 1. Pick your main stack, or several nights of the same target and exposure (Command-click to pick more than one).
 # 2. Optionally pick a short-exposure stack for a bright core (for example 10 s for M42), or press Skip.
-# 3. Say what you shot. It runs Siril, then opens the results folder.
+# 3. Say what you shot.
+# 4. Pick normal or strong noise cleanup. It runs Siril, then opens the results folder.
 
 cd "$(dirname "$0")"
 
@@ -30,6 +31,10 @@ case "$CHOICE" in
   *) PRESET=auto ;;
 esac
 
+NOISE=$(osascript -e 'button returned of (display dialog "Noise cleanup: Normal for most nights. Strong for short, moonlit or Alt-Az stacks that look grainy or show diagonal streaks." buttons {"Strong", "Normal"} default button "Normal" with title "Seestar Flow")') || exit 0
+DENOISE=normal
+[ "$NOISE" = "Strong" ] && DENOISE=strong
+
 # Use the Mac's own python3. macOS blocks Siril's bundled Python from running outside Siril.
 if [ -x /opt/homebrew/bin/python3 ]; then
   PY=/opt/homebrew/bin/python3
@@ -55,10 +60,10 @@ fi
 EXTRA=()
 [ -n "$CORE" ] && EXTRA=(--core "$CORE")
 
-echo "Processing ${#FILES[@]} file(s) ($PRESET)..."
+echo "Processing ${#FILES[@]} file(s) ($PRESET, $DENOISE noise cleanup)..."
 for f in "${FILES[@]}"; do echo "  $f"; done
 [ -n "$CORE" ] && echo "  core stack: $CORE"
-"$PY" seestar_flow.py "${FILES[@]}" --preset "$PRESET" --outdir "$OUTDIR" "${EXTRA[@]}"
+"$PY" seestar_flow.py "${FILES[@]}" --preset "$PRESET" --denoise "$DENOISE" --outdir "$OUTDIR" "${EXTRA[@]}"
 STATUS=$?
 
 if [ $STATUS -eq 0 ] && [ -d "$OUTDIR" ]; then

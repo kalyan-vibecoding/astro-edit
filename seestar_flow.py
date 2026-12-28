@@ -12,14 +12,17 @@ Needs Siril 1.4.0 or newer (tested with 1.4.2). Uses only the Python standard li
 so the Mac's own python3 is enough (macOS blocks Siril's bundled one).
 
 Steps, in order:
-  0. Only when asked: combine several nightly stacks (star registration, weighted by frame count),
+  0. Only when asked: combine several nightly stacks (star registration, weighted by total exposure time),
      then blend a short-exposure stack into the clipped core (HDR style, on linear data).
   1. Copy the file, convert to 32-bit, trim the ragged stacking edges.
   2. Background (light pollution gradient) removal: GraXpert AI if installed, else Siril subsky.
   3. Plate solve + SPCC (photometric color calibration against Gaia star spectra).
-  4. Optional green removal, optional deconvolution, noise reduction (GraXpert or Siril).
-  5. Optional StarNet star removal so the nebula and the stars are stretched separately.
-  6. Stretch with GHS, set a neutral dark-gray background, gentle saturation.
+  4. Optional green removal, optional deconvolution, noise reduction (GraXpert or Siril; --denoise strong
+     for short, moonlit or Alt-Az stacks).
+  5. Optional StarNet star removal so the nebula and the stars are stretched separately, with the stars
+     added back smaller and softer.
+  6. Stretch with GHS and automatic highlight protection (bright stars and cores keep their shape),
+     set a neutral dark-gray background, gentle saturation.
   7. Exports: 4:5 1080x1350 sRGB JPG for social, full-size 16-bit TIFF with lifted shadows for print,
      plus the calibrated linear FITS and the final FITS for SyQon or Lightroom work.
 
@@ -53,13 +56,21 @@ PRESETS = {
         "graxpert_denoise_strength": 0.4,      # GraXpert denoise strength 0..1
         "linear_bp_sigma": 3.0,                # before stretching, keep the sky this many noise sigmas above black
         "ghs_B": 4.0,                          # GHS focus: higher = stretch concentrated just above the background
-        "ghs_HP": 0.85,                        # GHS highlight protection: lower protects bright cores and stars more
+        "ghs_HP": 0.85,                        # GHS highlight protection, upper limit (lower protects bright cores and stars more)
+        "ghs_hp_percentile": 99.8,             # auto highlight protection: the brightest 0.2 % (star cores and halos, the
+                                               # brightest nebula such as the Flame) is stretched gently, so it keeps its
+                                               # shape instead of turning into flat white disks. --hp overrides it.
         "stretch_bg_target": 0.10,             # where the GHS stretch should put the background (0..1)
         "final_bg_target": 0.11,               # final background level: neutral dark gray
         "black_point_sigma": 3.0,              # black point = background minus this many noise sigmas
         "saturation": 0.30,                    # +30 % saturation
         "saturation_bg_factor": 1.5,           # only pixels brighter than 1.5 x (median + sigma) get saturated
         "starnet_star_strength": 0.75,         # with StarNet: stars get 75 % of the nebula's stretch
+        "star_ghs_HP": 0.35,                   # with StarNet: highlight protection for the stars (lower = smaller cores)
+        "star_brightness": 0.85,               # with StarNet: star layer brightness (lower = fainter, less dominant stars)
+        "star_soften_px": 0.8,                 # with StarNet: blur radius that softens hard star edges (0 = off)
+        "star_glow": 0.25,                     # with StarNet: strength of the soft glow around bright stars (0 = off)
+        "star_glow_px": 3.0,                   # with StarNet: how far that glow spreads, in pixels
         "print_bg_target": 0.17,               # print TIFF: background lifted to this level for metal prints
     },
     "galaxy": {
@@ -75,12 +86,18 @@ PRESETS = {
         "linear_bp_sigma": 3.0,
         "ghs_B": 6.0,
         "ghs_HP": 0.75,                        # galaxies have bright cores, so protect highlights more
+        "ghs_hp_percentile": 99.5,             # auto highlight protection: brightest 0.5 % (galaxy core and stars)
         "stretch_bg_target": 0.09,
         "final_bg_target": 0.10,
         "black_point_sigma": 3.0,
         "saturation": 0.25,
         "saturation_bg_factor": 1.5,
         "starnet_star_strength": 0.8,
+        "star_ghs_HP": 0.4,
+        "star_brightness": 0.9,
+        "star_soften_px": 0.7,
+        "star_glow": 0.2,
+        "star_glow_px": 3.0,
         "print_bg_target": 0.16,
     },
 }
@@ -100,6 +117,16 @@ CORE_MASK_HIGH = 0.80          # ...and fully replaces the main stack above this
 CORE_FEATHER_SIGMA = 8         # Gaussian blur (pixels) that softens the edge of the blend mask
 CORE_FEATHER_GAIN = 2.0        # how far the softened edge reaches outward (higher = wider)
 CORE_GHS_HP = 0.6              # after a core blend, GHS highlight protection is lowered to this (keeps the core's detail)
+# --denoise strong: for short, moonlit or Alt-Az stacks with grainy or streaky (walking) noise
+STRONG_DENOISE = {
+    "graxpert_denoise_strength": 0.8,  # GraXpert AI denoise strength (normal is 0.35 to 0.4)
+    "denoise_mod": 1.0,                # Siril NL-Bayes at full strength (used when GraXpert isn't installed)
+    "bg_darker": 0.01,                 # background lands 0.01 darker, so leftover noise near black shows less
+    "black_point_noise_keep": 0.25,    # black points are set as if a quarter of the original noise were left,
+                                       # like after a normal denoise, so the background isn't clipped harder
+    "saturation_bg_factor": 2.0,       # only clearly bright areas get saturation, so noise doesn't turn colorful
+}
+DENOISE_PROTECT = (0.3, 0.7)   # above 0.7 of full scale the un-denoised data is kept (saturated star cores)
 GHS_D_PROBES = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 7.0, 8.0, 9.0, 10.0]
 
 MAC_SIRIL_CLI = [
@@ -297,6 +324,20 @@ def mtf_mid(x, t):
     return min(max(x * (t - 1) / den, 0.0001), 0.9999)
 
 
+def luminance_percentile(path, pct, step=7):
+    """Brightness (0..1) below which pct percent of the image's pixels lie, using human-weighted luminance."""
+    hdr, off = read_fits_header(path)
+    nplanes = int(hdr.get("NAXIS3", 1)) if int(hdr.get("NAXIS", 2)) == 3 else 1
+    planes = [read_plane(path, hdr, off, k)[2][::step] for k in range(min(nplanes, 3))]
+    if len(planes) == 3:
+        lum = sorted(0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in zip(*planes))
+    else:
+        lum = sorted(planes[0])
+    if not lum:
+        return 1.0
+    return lum[min(len(lum) - 1, int(len(lum) * pct / 100.0))]
+
+
 def fmt(v):
     return f"{v:.6f}".rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
 
@@ -328,7 +369,7 @@ def stack_info(path):
     hdr, _ = read_fits_header(path)
     base = os.path.basename(path)
     info = {"path": path, "name": base, "hdr": hdr, "frames": None, "frames_from": None,
-            "target": None, "exp": None, "filter": None}
+            "target": None, "exp": None, "filter": None, "total": None, "total_from": None}
     m = SEESTAR_NAME_RE.search(base)
     if m:
         info.update(frames=int(m.group(1)), frames_from="file name", target=m.group(2).strip(),
@@ -338,6 +379,24 @@ def stack_info(path):
             v = hdr.get(key)
             if isinstance(v, (int, float)) and v >= 1:
                 info.update(frames=int(v), frames_from=f"FITS header {key}")
+                break
+    if not info["exp"]:
+        # sub exposure from the header; a value over 5 minutes is a total, not one Seestar sub
+        for key in ("EXPTIME", "EXPOSURE"):
+            v = hdr.get(key)
+            if isinstance(v, (int, float)) and 0 < v <= 300:
+                info["exp"] = float(v)
+                break
+    # total exposure time: frames x sub exposure, else a total from the header
+    if info["frames"] and info["exp"]:
+        info["total"] = info["frames"] * info["exp"]
+        info["total_from"] = f"{info['frames']} x {fmt(info['exp'])} s"
+    else:
+        for key in ("LIVETIME", "TOTALEXP", "TOTEXP", "EXPTIME", "EXPOSURE"):
+            v = hdr.get(key)
+            if isinstance(v, (int, float)) and v > (300 if key in ("EXPTIME", "EXPOSURE") else 0):
+                info["total"] = float(v)
+                info["total_from"] = f"FITS header {key}"
                 break
     if not info["target"]:
         info["target"] = str(hdr.get("OBJECT", "")).strip() or None
@@ -355,36 +414,55 @@ def describe(info):
     bits = [f"{info['frames']} frames ({info['frames_from']})" if info["frames"] else "frame count unknown"]
     if info["exp"]:
         bits.append(f"{fmt(info['exp'])} s subs")
+    if info.get("total"):
+        bits.append(f"{info['total'] / 60:.0f} min total")
     if info["filter"]:
         bits.append(f"filter {info['filter']}")
     return f"{info['name']}: " + ", ".join(bits)
 
 
+def fmt_minutes(seconds):
+    m = int(round(seconds / 60))
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
+
+
 def combine_nights(S, wd, infos, equal_weights, note):
-    """Register several nightly stacks on their stars and average them, weighted by frame count.
+    """Register several nightly stacks on their stars and average them, weighted by total exposure time
+    (frames x sub exposure), falling back to frame count, then to equal weights.
     Returns the name (in wd) of the combined linear 32-bit FITS."""
     for what, key in (("targets", "target"), ("sub exposures", "exp"), ("filters", "filter")):
         if not _same(i[key] for i in infos):
             vals = ", ".join(str(i[key]) for i in infos)
             note(f"WARNING: the files have different {what} ({vals}). Combining anyway; check the result.")
-    known = all(i["frames"] for i in infos)
-    use_weights = known and not equal_weights and len({i["frames"] for i in infos}) > 1
     for i in infos:
         note("Night " + describe(i))
+    # Siril's -weight=nbstack weighs each file by its STACKCNT keyword, so we write the weight there:
+    # total seconds when every night's exposure is known, else frame count.
+    if all(i["total"] for i in infos):
+        wkind, wvals = "total exposure time", [max(1, int(round(i["total"]))) for i in infos]
+    elif all(i["frames"] for i in infos):
+        wkind, wvals = "frame count", [i["frames"] for i in infos]
+    else:
+        wkind, wvals = None, None
+    use_weights = bool(wkind) and not equal_weights and len(set(wvals)) > 1
     if equal_weights:
         note("Weights: equal (--equal-weights)")
-    elif not known:
-        note("Weights: equal, because the frame count of at least one file is unknown")
-    elif use_weights:
-        tot = sum(i["frames"] for i in infos)
-        note("Weights: by frame count (" + ", ".join(f"{100 * i['frames'] / tot:.0f} %" for i in infos) + ")")
+    elif not wkind:
+        note("Weights: equal, because the exposure time and frame count of at least one file are unknown")
+    elif not use_weights:
+        note(f"Weights: equal (every night has the same {wkind})")
+    else:
+        tot = sum(wvals)
+        if wkind == "frame count":
+            note("Weights: by frame count, because the exposure time of at least one file is unknown")
+        note(f"Weights: by {wkind} (" + ", ".join(f"{100 * v / tot:.0f} %" for v in wvals) + ")")
 
     d = os.path.join(wd, "nights")
     os.makedirs(d)
     lines = ["set32bits", "cd nights"]
     for k, info in enumerate(infos, 1):
         shutil.copyfile(info["path"], os.path.join(d, f"n{k:02d}.fit"))
-        lines += [f"load n{k:02d}", f"update_key STACKCNT {info['frames'] if use_weights else 1}", f"save n{k:02d}"]
+        lines += [f"load n{k:02d}", f"update_key STACKCNT {wvals[k - 1] if use_weights else 1}", f"save n{k:02d}"]
     rej = "w 3 3" if len(infos) >= 3 else "none"
     weight = " -weight=nbstack" if use_weights else ""
     lines += [
@@ -393,6 +471,14 @@ def combine_nights(S, wd, infos, equal_weights, note):
         "seqapplyreg night -framing=min -interp=lanczos4",  # keep only the area all nights share
         f"stack r_night rej {rej} -norm=addscale{weight} -32b -out=../00_combined",
     ]
+    # put the real totals back in the combined file's header (STACKCNT held the weights)
+    fix = ["load ../00_combined"]
+    if all(i["frames"] for i in infos):
+        fix.append(f"update_key STACKCNT {sum(i['frames'] for i in infos)}")
+    if all(i["total"] for i in infos):
+        fix.append(f"update_key LIVETIME {sum(i['total'] for i in infos):.1f}")
+    if len(fix) > 1:
+        lines += fix + ["save ../00_combined"]
     ok, log = S.run("combine_nights", lines, allow_fail=True)
     if not os.path.isfile(os.path.join(wd, "00_combined.fit")):
         tail = "\n".join(l for l in log.splitlines() if l.startswith("log:"))[-1200:]
@@ -403,6 +489,8 @@ def combine_nights(S, wd, infos, equal_weights, note):
         note(f"WARNING: only {n} of {len(infos)} nights could be matched on stars and were combined.")
     m = re.search(r"Saving FITS: file \.\./00_combined\.fit, \d layer\(s\), (\d+)x(\d+)", log)
     size = f", common area {m.group(1)}x{m.group(2)} px" if m else ""
+    if all(i["total"] for i in infos):
+        note(f"Total exposure combined: {fmt_minutes(sum(i['total'] for i in infos))}")
     note(f"Combined {n} nights: star registration, additive+scale normalization, "
          f"{'winsorized rejection' if rej != 'none' else 'no rejection'}{size}")
     return "00_combined"
@@ -526,7 +614,7 @@ def main():
                     help="optional short-exposure stack of the same target (for example 10 s for M42). "
                          "Its data replaces the clipped bright core of the main stack before stretching")
     ap.add_argument("--equal-weights", action="store_true",
-                    help="with several nights, give every night the same weight instead of weighting by frame count")
+                    help="with several nights, give every night the same weight instead of weighting by total exposure time")
     ap.add_argument("--preset", choices=["auto", "nebula", "galaxy"], default="auto",
                     help="auto picks nebula when the FITS FILTER says LP, else galaxy")
     ap.add_argument("--name", help="name used for the output files (default: OBJECT keyword or file name)")
@@ -537,11 +625,15 @@ def main():
     ap.add_argument("--starnet", default="auto",
                     help="'auto' uses StarNet if its path is set in Siril Preferences, 'off', or a path to set it")
     ap.add_argument("--deconv", action="store_true", help="add a mild Richardson-Lucy deconvolution (sharpening)")
-    ap.add_argument("--no-denoise", action="store_true", help="skip noise reduction")
+    ap.add_argument("--denoise", choices=["normal", "strong", "off"], default="normal",
+                    help="noise reduction: 'normal' (gentle), 'strong' for short, moonlit or Alt-Az stacks with grainy "
+                         "or streaky (walking) noise, or 'off'")
+    ap.add_argument("--no-denoise", action="store_true", help="same as --denoise off")
     ap.add_argument("--saturation", type=float, help="override the preset saturation (0.3 = +30 %%)")
     ap.add_argument("--background", type=float, help="override the final background level (0.11 = dark gray)")
     ap.add_argument("--hp", type=float,
-                    help="override GHS highlight protection (lower keeps bright cores and stars from turning white, e.g. 0.6)")
+                    help="fixed GHS highlight protection instead of the automatic one (lower keeps bright cores and "
+                         "stars from turning white, e.g. 0.6)")
     ap.add_argument("--flip", choices=["auto", "on", "off"], default="auto",
                     help="flip top to bottom so north is up; 'auto' flips unless the FITS says ROWORDER=BOTTOM-UP. Use 'off' for files stacked in Siril")
     ap.add_argument("--keep-work", action="store_true", help="keep intermediate files and logs (always kept on error)")
@@ -570,6 +662,15 @@ def main():
         P["final_bg_target"] = args.background
     if args.hp is not None:
         P["ghs_HP"] = args.hp
+    if args.no_denoise:
+        args.denoise = "off"
+    if args.denoise == "strong":
+        P["graxpert_denoise_strength"] = STRONG_DENOISE["graxpert_denoise_strength"]
+        P["denoise_mod"] = STRONG_DENOISE["denoise_mod"]
+        P["saturation_bg_factor"] = max(P["saturation_bg_factor"], STRONG_DENOISE["saturation_bg_factor"])
+        if args.background is None:
+            P["final_bg_target"] -= STRONG_DENOISE["bg_darker"]
+            P["stretch_bg_target"] -= STRONG_DENOISE["bg_darker"]
 
     inst = str(hdr.get("INSTRUME", "")) + " " + str(hdr.get("TELESCOP", ""))
     sensor = args.sensor or ("ZWO Seestar S30" if "S30" in inst else DEFAULT_SENSOR)
@@ -585,6 +686,8 @@ def main():
     outdir = os.path.abspath(args.outdir or os.path.join(os.path.dirname(src), default_out))
     wd = os.path.join(outdir, "work")
     logdir = os.path.join(wd, "logs")
+    if os.path.isdir(wd):
+        shutil.rmtree(wd, ignore_errors=True)   # leftovers from an earlier run of the same file
     os.makedirs(logdir, exist_ok=True)
 
     siril_exe = find_exe(args.siril, MAC_SIRIL_CLI, ["siril-cli"])
@@ -690,10 +793,16 @@ def main():
     if args.deconv:
         lines += ["makepsf stars -sym", "rl -alpha=3000 -iters=10 -tv"]
         note("Deconvolution: Richardson-Lucy, PSF from stars, 10 iterations, TV regularisation")
-    denoise_done = args.no_denoise
-    if not args.no_denoise and not gx:
-        lines.append(f"denoise -mod={fmt(P['denoise_mod'])}")
-        note(f"Noise reduction: Siril NL-Bayes, mod {P['denoise_mod']}")
+    lines.append("save 04_pre")
+    strong = args.denoise == "strong"
+    siril_dn = f"denoise -mod={fmt(P['denoise_mod'])}"
+    siril_dn_note = f"Siril NL-Bayes, mod {P['denoise_mod']}" + (" (strong)" if strong else "")
+    denoise_done = args.denoise == "off"
+    if denoise_done:
+        note("Noise reduction: off")
+    if not denoise_done and not gx:
+        lines.append(siril_dn)
+        note(f"Noise reduction: {siril_dn_note}")
         denoise_done = True
     lines.append("save 04_linear")
     S.run("linear", lines)
@@ -702,38 +811,71 @@ def main():
                           ["-cmd", "denoising", "-strength", fmt(P["graxpert_denoise_strength"])], logdir, "denoise")
         if dn:
             S.run("denoise_graxpert_load", [f"load {dn}", "save 04_linear"])
-            note(f"Noise reduction: GraXpert AI, strength {P['graxpert_denoise_strength']}")
+            note(f"Noise reduction: GraXpert AI, strength {P['graxpert_denoise_strength']}" + (" (strong)" if strong else ""))
         else:
-            S.run("denoise_siril", ["load 04_linear", f"denoise -mod={fmt(P['denoise_mod'])}", "save 04_linear"])
-            note(f"Noise reduction: GraXpert denoise unavailable, used Siril NL-Bayes, mod {P['denoise_mod']}")
+            S.run("denoise_siril", ["load 04_linear", siril_dn, "save 04_linear"])
+            note(f"Noise reduction: GraXpert denoise unavailable, used {siril_dn_note}")
+    if args.denoise != "off":
+        # Denoisers treat the flat, saturated tops of bright stars as defects and fill them in, which leaves
+        # dark holes or rings in star cores. Bright areas have almost no visible noise, so blend the original
+        # back in there, fading in smoothly between the two levels below.
+        lo, hi = DENOISE_PROTECT
+        S.run("denoise_protect", [
+            "load 04_linear",
+            f'pm "$04_pre$*min(1,max(0,($04_pre$-{fmt(lo)})/{fmt(hi - lo)})) + '
+            f'$04_linear$*(1-min(1,max(0,($04_pre$-{fmt(lo)})/{fmt(hi - lo)})))" -nosum',
+            "save 04_linear",
+        ])
+        note(f"Bright star cores protected from noise reduction (original data used above {hi:g}, "
+             f"blended from {lo:g})")
 
     # 5. Optional StarNet ------------------------------------------------------------------------------
     use_starnet = False
-    if args.starnet != "off":
+    if args.starnet == "off":
+        say("5/7 StarNet switched off (--starnet off)")
+        note("Stars: StarNet switched off, so the stars stay in the image and the stretch protects them")
+    else:
         pre = []
         if args.starnet != "auto":
             pre.append(f'set "core.starnet_exe={args.starnet}"')
         _, glog = S.run("starnet_check", pre + ["get core.starnet_exe"], allow_fail=True)
-        m = re.search(r"core\.starnet_exe = (.+)", glog)
-        if m and "(not set)" not in m.group(1):
-            say("5/7 Removing stars with StarNet")
+        m = re.search(r"core\.starnet_exe = (.*)", glog)
+        sn_path = m.group(1).strip() if m else ""
+        if sn_path and sn_path not in ("(not set)", "(null)", "''", '""'):
+            say("5/7 Removing stars with StarNet (soft stars)")
             ok, _ = S.run("starnet", ["load 04_linear", "starnet -stretch", "save 05_starless"], allow_fail=True)
             if ok and glob.glob(os.path.join(wd, "starmask_04_linear.*")):
                 use_starnet = True
-                note("Stars: StarNet, nebula and stars stretched separately, then screen-blended")
+                note("Stars: StarNet took them out, so the nebula is stretched on its own; "
+                     "the stars go back smaller and softer at the end")
             else:
-                note("Stars: StarNet failed, continuing with stars in the image")
-    if not use_starnet:
-        say("5/7 StarNet not used (not set in Siril Preferences, or switched off)")
+                say("    StarNet did not run, so the stars stay in the image. The log is in work/logs.")
+                note(f"Stars: StarNet is set ({sn_path}) but did not run, so the stars stay in the image "
+                     "(see the starnet log in work/logs)")
+        else:
+            say("5/7 Soft stars skipped: StarNet isn't set up on this computer "
+                "(the README section 'Soft stars with StarNet' shows how)")
+            note("Stars: StarNet isn't set up, so the stars stay in the image and the stretch protects them. "
+                 "The README section 'Soft stars with StarNet' shows how to turn soft stars on.")
 
     # 6. Stretch ---------------------------------------------------------------------------------------
     say("6/7 Stretching, background and saturation")
     base = "05_starless" if use_starnet else "04_linear"
     # remove the sky pedestal first, so the stretch works on the faint signal and not on the offset
-    _, slog = S.run("stats_linear", [f"load {base}", "stat"])
-    st = parse_stats(slog)[0]
+    _, slog = S.run("stats_linear", [f"load {base}", "stat", "load 04_linear", "stat", "load 04_pre", "stat"])
+    sts = parse_stats(slog)
+    st, st_lin, st_pre = sts[0], sts[-2], sts[-1]
     noise = sum(v[1] for v in st.values()) / len(st)
-    lin_bp = max(0.0, min(v[0] for v in st.values()) - P["linear_bp_sigma"] * noise)
+    # Black points are placed a few noise sigmas below the sky. Two things shrink the measured noise without
+    # removing streaks and blotches (walking noise): StarNet's smooth starless image and --denoise strong.
+    # Black points then use the noise of the normal denoised image with stars, so neither clips the
+    # background harder or blows up the stretch.
+    noise_ref = sum(v[1] for v in st_lin.values()) / len(st_lin)
+    if args.denoise == "strong":
+        noise_pre = sum(v[1] for v in st_pre.values()) / len(st_pre)
+        noise_ref = max(noise_ref, STRONG_DENOISE["black_point_noise_keep"] * noise_pre)
+    nr = max(1.0, noise_ref / noise) if noise > 0 else 1.0
+    lin_bp = max(0.0, min(v[0] for v in st.values()) - P["linear_bp_sigma"] * noise * nr)
     _, blog = S.run("linear_blackpoint", [f"load {base}", f"linstretch -BP={lin_bp:.6f}", "save 05_bp", "stat"])
     base = "05_bp"
     st = parse_stats(blog)[-1]
@@ -741,7 +883,20 @@ def main():
     noise = sum(v[1] for v in st.values()) / len(st)
     sp = max(0.0, bg - 0.5 * noise)
     note(f"Linear black point: {lin_bp:.5f} (sky pedestal removed, background kept {P['linear_bp_sigma']} sigma above zero)")
-    ghs = f"-B={fmt(P['ghs_B'])} -SP={sp:.6f} -HP={fmt(P['ghs_HP'])} -human"
+
+    # Highlight protection (GHS HP): above HP the stretch turns into a gentle straight line, so star halos and
+    # the brightest nebula keep their gradations instead of piling up at pure white.
+    if args.hp is not None:
+        hp = args.hp
+        hp_how = "fixed with --hp"
+    else:
+        pct = P["ghs_hp_percentile"]
+        p_lum = luminance_percentile(os.path.join(wd, base + ".fit"), pct)
+        hp = min(P["ghs_HP"], max(p_lum, sp + 20 * noise, 0.01))
+        hp_how = (f"automatic: the brightest {100 - pct:g} % of the image starts at {p_lum:.4f}"
+                  + (f", capped at {P['ghs_HP']}" if hp == P["ghs_HP"] and p_lum > hp else ""))
+    hp = min(1.0, max(hp, sp + 0.005))
+    ghs = f"-B={fmt(P['ghs_B'])} -SP={sp:.6f} -HP={hp:.6f} -human"
 
     probe = []
     for d in GHS_D_PROBES:
@@ -756,39 +911,51 @@ def main():
 
     _, s2log = S.run("stretch", [f"load {base}", f"ght -D={fmt(best_d)} {ghs}", "save 06_stretched", "stat"])
     st2 = parse_stats(s2log)[-1]
-    note(f"Stretch: GHS D={fmt(best_d)}, B={P['ghs_B']}, SP={sp:.4f}, HP={P['ghs_HP']} (luminance weighted)")
+    note(f"Stretch: GHS D={fmt(best_d)}, B={P['ghs_B']}, SP={sp:.4f}, HP={hp:.4f} ({hp_how}), luminance weighted")
 
     tone = ["load 06_stretched"]
     target = P["final_bg_target"]
     if color_ok:
         bgm = lum_median(st2)
         nz = sum(v[1] for v in st2.values()) / len(st2)
-        lo = max(0.0, min(min(v[0] for v in st2.values()) - P["black_point_sigma"] * nz, bgm * 0.9))
+        lo = max(0.0, min(min(v[0] for v in st2.values()) - P["black_point_sigma"] * nz * nr, bgm * 0.9))
         mid = mtf_mid((bgm - lo) / (1 - lo), target)
         tone.append(f"mtf {lo:.6f} {mid:.6f} 1")
-        note(f"Background: black point {lo:.4f}, midtone {mid:.4f}, linked (keeps SPCC balance), target {target}")
+        note(f"Background: black point {lo:.4f}, midtone {mid:.4f}, linked (keeps SPCC balance), target {target:g}")
     else:
         for chan in ("R", "G", "B"):
             m_, n_, _x = st2[chan]
-            lo = max(0.0, min(m_ - P["black_point_sigma"] * n_, m_ * 0.9))
+            lo = max(0.0, min(m_ - P["black_point_sigma"] * n_ * nr, m_ * 0.9))
             mid = mtf_mid((m_ - lo) / (1 - lo), target)
             tone.append(f"mtf {lo:.6f} {mid:.6f} 1 {chan}")
-        note(f"Background: neutralised per channel to {target} (fallback, no SPCC)")
+        note(f"Background: neutralised per channel to {target:g} (fallback, no SPCC)")
     tone.append(f"satu {fmt(P['saturation'])} {fmt(P['saturation_bg_factor'])}")
     note(f"Saturation: +{int(round(P['saturation'] * 100))} %, background protected (factor {P['saturation_bg_factor']})")
     tone.append("save 07_tone")
     S.run("tone", tone)
 
     if use_starnet:
+        # stars: their own gentler stretch with strong highlight protection, a slight blur that softens hard
+        # edges, a little dimming, and a faint wide glow, then screen-blended onto the nebula
         sd = best_d * P["starnet_star_strength"]
-        S.run("stars", [
-            "load starmask_04_linear",
-            f"ght -D={fmt(sd)} -B={fmt(P['ghs_B'])} -SP=0 -HP=0.6 -human",
-            "save 07_stars",
-            'pm "~((~$07_tone$)*(~$07_stars$))" -nosum',
-            "save 08_final",
-        ])
-        note(f"Stars: GHS D={fmt(sd)}, screen-blended back")
+        lines = ["load starmask_04_linear",
+                 f"ght -D={fmt(sd)} -B={fmt(P['ghs_B'])} -SP=0 -HP={fmt(P['star_ghs_HP'])} -human",
+                 "save 07_stars_raw"]
+        soft = "07_stars_raw"
+        if P["star_soften_px"] > 0:
+            lines += [f"gauss {fmt(P['star_soften_px'])}", "save 07_stars_soft"]
+            soft = "07_stars_soft"
+        layer = f"${soft}$*{fmt(P['star_brightness'])}"
+        if P["star_glow"] > 0:
+            lines += ["load 07_stars_raw", f"gauss {fmt(P['star_glow_px'])}", "save 07_stars_glow"]
+            layer = f"~((~({layer}))*(~($07_stars_glow$*{fmt(P['star_glow'])})))"
+        lines += [f'pm "{layer}" -nosum', "save 07_stars",
+                  'pm "~((~$07_tone$)*(~$07_stars$))" -nosum',
+                  "icc_assign working",          # pixel math output has no color profile; the exports need one
+                  "save 08_final"]
+        S.run("stars", lines)
+        note(f"Stars: GHS D={fmt(sd)}, HP={P['star_ghs_HP']}, softened {P['star_soften_px']} px, "
+             f"brightness {P['star_brightness']}, glow {P['star_glow']} over {P['star_glow_px']} px, screen-blended back")
     else:
         S.run("final", ["load 07_tone", "save 08_final"])
 
