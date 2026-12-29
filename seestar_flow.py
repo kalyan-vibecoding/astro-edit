@@ -358,7 +358,9 @@ def run_graxpert(exe, infile, outbase, args, logdir, tag):
 # ---------------------------------------------------------------------------------------------
 # Seestar names its stacks like "Stacked_208_M 42_20.0s_LP_20261220-235959.fit":
 # frame count, target, sub exposure, filter, date.
-SEESTAR_NAME_RE = re.compile(r"Stacked_(\d+)_(.+?)_(\d+(?:\.\d+)?)s_([A-Za-z0-9]+)(?:_|\.|$)", re.I)
+# The filter part is optional (some Seestar apps leave it out and put the date there), and it must start
+# with a letter, so a date such as 20261228 is never read as a filter.
+SEESTAR_NAME_RE = re.compile(r"Stacked_(\d+)_(.+?)_(\d+(?:\.\d+)?)s(?:_([A-Za-z][A-Za-z0-9]*))?(?:_|\.|$)", re.I)
 
 
 def stack_info(path):
@@ -370,7 +372,7 @@ def stack_info(path):
     m = SEESTAR_NAME_RE.search(base)
     if m:
         info.update(frames=int(m.group(1)), frames_from="file name", target=m.group(2).strip(),
-                    exp=float(m.group(3)), filter=m.group(4).upper())
+                    exp=float(m.group(3)), filter=m.group(4).upper() if m.group(4) else None)
     if not info["frames"]:
         for key in ("STACKCNT", "NCOMBINE", "NSTACK"):
             v = hdr.get(key)
