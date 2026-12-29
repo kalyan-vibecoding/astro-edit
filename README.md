@@ -1,5 +1,7 @@
 # Seestar Flow: one-click Siril processing
 
+Made by pavelscapture.
+
 Seestar Flow takes one stacked Seestar FITS, or several nights of the same target, and gives you finished files, with no Siril menus to click. It runs Siril in the background and follows a standard hand-processing recipe: trim, gradient removal, plate solve, SPCC color calibration, noise reduction, a gentle stretch, a neutral dark-gray background, light saturation, and two exports.
 
 ## Before you start
