@@ -1,6 +1,16 @@
 # Seestar Flow: one-click Siril processing
 
-Seestar Flow takes one stacked Seestar FITS, or several nights of the same target, and gives you finished files, with no Siril menus to click. It runs Siril in the background and follows the same recipe we use by hand: trim, gradient removal, plate solve, SPCC color calibration, noise reduction, a gentle stretch, a neutral dark-gray background, light saturation, and two exports.
+Seestar Flow takes one stacked Seestar FITS, or several nights of the same target, and gives you finished files, with no Siril menus to click. It runs Siril in the background and follows a standard hand-processing recipe: trim, gradient removal, plate solve, SPCC color calibration, noise reduction, a gentle stretch, a neutral dark-gray background, light saturation, and two exports.
+
+## Before you start
+
+- **macOS only.** Seestar Flow runs on a Mac (tested on Apple Silicon with macOS 26). The launcher is a Mac `.command` file.
+- **Install the tools yourself.** Siril is required, and GraXpert and StarNet are optional. None of them is bundled here. "What you need" below says where to get each one.
+- **Which Seestar.** The color calibration (SPCC) assumes a **Seestar S50 Pro** by default. Files from an S30 are detected from the FITS header automatically. For a regular **Seestar S50**, run the flow from Terminal with `--sensor "ZWO Seestar S50"`, because the launcher has no sensor question ("Running it" below shows how to start it from Terminal). The sensor names Siril 1.4 knows are `ZWO Seestar S50 Pro`, `ZWO Seestar S50` and `ZWO Seestar S30`. Example:
+
+```
+python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO Seestar S50"
+```
 
 ## What's new (Dec 29)
 
@@ -31,14 +41,14 @@ This is the one list of every app Seestar Flow uses. Only Siril and python3 are 
 | **Siril 1.4.0 or newer** (tested with 1.4.2; 1.4.6 is current) | Required | siril.org, installed in Applications | It looks for `/Applications/Siril.app` (or `Applications` in your home folder). Use `--siril /path/to/siril-cli` if it lives elsewhere. |
 | **python3** | Required | Already on your Mac. The first run may offer to install the command line developer tools: click Install. | The launcher uses Homebrew's python3 if you have it, else the Mac's own `/usr/bin/python3`. |
 | **Internet** | Required for color | Your normal connection | Plate solving and SPCC download star data during the run. To work offline, install Siril's local star catalogues once with the catalogue installer script in Siril's Scripts menu (its log calls it Catalog_Installer.py). |
-| **StarNet2 CLI** | Optional, for soft stars | starnetastro.com/cli-tools. The build that works on your Mac mini M4 is StarNet2 2.6.2, macOS ARM64 CoreML CLI. The file inside is `starnet++`. | It asks Siril for the StarNet path you set in Siril's Preferences > Miscellaneous, or you pass it once with `--starnet`. See "Soft stars with StarNet" below. |
+| **StarNet2 CLI** | Optional, for soft stars | starnetastro.com/cli-tools. On Apple Silicon Macs (M1 to M4), StarNet2 2.6.2 macOS ARM64 CoreML CLI is tested and works. The file inside is `starnet++`. | It asks Siril for the StarNet path you set in Siril's Preferences > Miscellaneous, or you pass it once with `--starnet`. See "Soft stars with StarNet" below. |
 | **GraXpert** | Optional, for AI gradient removal and AI denoise | Its GitHub releases page (github.com/Steffenhir/GraXpert/releases), or the GraXpert website. Pick the macOS build and drag GraXpert into Applications. | It looks for `/Applications/GraXpert.app` (or `Applications` in your home folder), or a `GraXpert` command in Terminal's path. Use `--graxpert /path/to/GraXpert` if it lives elsewhere, or `--graxpert off` to skip it. |
 
 How to tell what was used: the Terminal window and the report name each tool. "Background: Siril subsky" and "Noise reduction: Siril NL-Bayes" mean GraXpert wasn't found. "Background: GraXpert AI" means it was. "Removing stars with StarNet (soft stars)" means StarNet ran.
 
 The launcher uses your Mac's own python3, not the one inside Siril, because macOS blocks Siril's copy from running on its own. The first time, macOS may offer to install the command line developer tools. Click Install and let it finish.
 
-## One-time setup on your Mac mini
+## One-time setup on your Mac
 
 You do this once. After that, you only double-click the launcher.
 
@@ -46,7 +56,7 @@ You do this once. After that, you only double-click the launcher.
 2. **Make a folder for Seestar Flow.** It can be anywhere: Documents, the Desktop, or another drive. Name it something like `SirilFlow`. If it's on an external drive, that drive has to be plugged in whenever you run the flow.
 3. **Put the two files in that folder.** Copy `seestar_flow.py` and `Seestar Flow.command` into it, side by side. If your browser added `.txt` to either name, remove it: select the file, press Command + I, delete `.txt` under Name & Extension, and choose Use .py or Use .command. You don't need to type the folder's path anywhere, because the launcher finds `seestar_flow.py` next to itself.
 4. **Let the launcher run.** Open Terminal (Applications > Utilities > Terminal). Type `chmod +x` followed by one space, and don't press Return yet. Drag `Seestar Flow.command` from Finder into the Terminal window, and its full path appears after what you typed. Press Return. No message means it worked.
-5. **Approve it once.** Recent macOS versions block scripts downloaded from the internet. In Terminal, type `xattr -d com.apple.quarantine` and then one space (the space matters, because the file's path goes after it). Drag `Seestar Flow.command` in again, so the line reads like `xattr -d com.apple.quarantine /Volumes/KALYAN-MINI-SSD/.../SirilFlow/Seestar\ Flow.command`, and press Return. Now a double-click opens it with no warning. (Instead, you can open System Settings > Privacy & Security and click Open Anyway next to the blocked file.)
+5. **Approve it once.** Recent macOS versions block scripts downloaded from the internet. In Terminal, type `xattr -d com.apple.quarantine` and then one space (the space matters, because the file's path goes after it). Drag `Seestar Flow.command` in again, so the line reads like `xattr -d com.apple.quarantine /Volumes/MyDrive/SirilFlow/Seestar\ Flow.command`, and press Return. Now a double-click opens it with no warning. (Instead, you can open System Settings > Privacy & Security and click Open Anyway next to the blocked file.)
 6. **Optional extras.** GraXpert and StarNet are listed in "What you need" above, with where to get each. The flow uses them automatically when it finds them.
 
 Tip: to copy the path of any file or folder, right-click it in Finder, hold the Option key, and choose **Copy "…" as Pathname**.
@@ -165,7 +175,7 @@ All the numbers live at the top of `seestar_flow.py`, in `PRESETS`, each with a 
 | `star_glow` | 0.25 | 0.2 | bigger soft glow on bright stars (StarNet only) | crisper stars |
 | `star_soften_px` | 0.8 | 0.7 | softer star edges (StarNet only) | sharper star edges |
 
-When a change works well for a target, tell me, and I will add it to our recipe log so it can become its own preset.
+When a change works well for a target, write the values down. The report in each results folder lists every value used, so you can repeat it next time.
 
 ## Grainy or streaky stacks
 
@@ -175,9 +185,9 @@ Short stacks, moonlit nights and Alt-Az sessions without dithering often show gr
 
 StarNet is a free program that removes stars from an image. Seestar Flow uses it through Siril, which needs the command line version (CLI) of StarNet. This takes about 10 minutes, once.
 
-1. **Download it.** On starnetastro.com, open the CLI tools page (starnetastro.com/cli-tools) and download StarNet2 2.6.2, macOS ARM64 CoreML CLI. That is the Apple Silicon build that runs on your Mac mini M4.
-2. **Put the folder anywhere.** Double-click the zip. The folder it makes can live in Applications or on another drive, such as your external SSD. If it's on an external drive, that drive has to be plugged in whenever you run the flow. Inside the folder is the file `starnet++`.
-3. **Let macOS run it.** In Terminal, type `xattr -dr com.apple.quarantine` and then one space, drag the StarNet folder into the window, and press Return. The line reads like `xattr -dr com.apple.quarantine /Volumes/KALYAN-MINI-SSD/StarNet2`. Then type `chmod +x` and one space, drag the `starnet++` file in, and press Return.
+1. **Download it.** On starnetastro.com, open the CLI tools page (starnetastro.com/cli-tools) and download StarNet2 2.6.2, macOS ARM64 CoreML CLI. That is the Apple Silicon build (M1 to M4 Macs). On an older Intel Mac, pick the Intel build instead.
+2. **Put the folder anywhere.** Double-click the zip. The folder it makes can live in Applications or on another drive, such as an external SSD. If it's on an external drive, that drive has to be plugged in whenever you run the flow. Inside the folder is the file `starnet++`.
+3. **Let macOS run it.** In Terminal, type `xattr -dr com.apple.quarantine` and then one space, drag the StarNet folder into the window, and press Return. The line reads like `xattr -dr com.apple.quarantine /Volumes/MyDrive/StarNet2`. Then type `chmod +x` and one space, drag the `starnet++` file in, and press Return.
 4. **Tell Siril where it is.** Open Siril, go to Preferences > Miscellaneous, and set the StarNet executable location to the `starnet++` file. Click Apply and quit Siril. Instead, you can add `--starnet` and the path to `starnet++` to one Terminal run, and the flow saves that path in Siril for you.
 5. **Run Seestar Flow as usual.** The Terminal window says "Removing stars with StarNet (soft stars)" at step 5. If it says "Soft stars skipped: StarNet isn't set up", Siril can't see StarNet yet, so check step 4. If StarNet is set up but fails, the run carries on with the stars in the image and the report says so.
 
@@ -188,4 +198,7 @@ StarNet works best on nebulae. On galaxies it can eat the galaxy's own bright kn
 - The SPCC curve for the S50 Pro in Siril's database is a community estimate that has not been checked against real images yet. Colors should still be close. If something looks off, compare a run with `--sensor "ZWO Seestar S50"`.
 - `--starnet /path/to/starnet2` saves that path into your Siril preferences, the same as setting it in the Preferences window.
 - If you have PixInsight, the same steps map to its SPCC, GraXpert, NoiseXTerminator and GHS tools, and this flow could be ported later.
-- You can also send the stacked FITS to me in our chat, including several nights or a core stack. I run the same flow and send back the JPG and TIFF. My copy cannot reach the star catalogues, so for SPCC-accurate color the Mac run is better.
+
+## License
+
+Seestar Flow is released under the MIT License (see `LICENSE`). Siril, GraXpert and StarNet are separate programs with their own licenses.
