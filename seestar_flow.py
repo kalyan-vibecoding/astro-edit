@@ -21,8 +21,7 @@ Steps, in order:
      for short, moonlit or Alt-Az stacks).
   5. Optional StarNet star removal so the nebula and the stars are stretched separately, with the stars
      added back smaller and softer.
-  6. Stretch with GHS and automatic highlight protection (bright stars and cores keep their shape),
-     set a neutral dark-gray background, gentle saturation.
+  6. Stretch with GHS, set a neutral dark-gray background, gentle saturation.
   7. Exports: 4:5 1080x1350 sRGB JPG for social, full-size 16-bit TIFF with lifted shadows for print,
      plus the calibrated linear FITS and the final FITS for SyQon or Lightroom work.
 
@@ -56,10 +55,9 @@ PRESETS = {
         "graxpert_denoise_strength": 0.4,      # GraXpert denoise strength 0..1
         "linear_bp_sigma": 3.0,                # before stretching, keep the sky this many noise sigmas above black
         "ghs_B": 4.0,                          # GHS focus: higher = stretch concentrated just above the background
-        "ghs_HP": 0.85,                        # GHS highlight protection, upper limit (lower protects bright cores and stars more)
-        "ghs_hp_percentile": 99.8,             # auto highlight protection: the brightest 0.2 % (star cores and halos, the
-                                               # brightest nebula such as the Flame) is stretched gently, so it keeps its
-                                               # shape instead of turning into flat white disks. --hp overrides it.
+        "ghs_HP": 0.85,                        # GHS highlight protection: lower protects bright cores and stars more
+        "ghs_hp_percentile": 99.8,             # only with --hp auto: the brightest 0.2 % is stretched gently (experimental;
+                                               # on real Horsehead data it made the nebula flat, so it is off by default)
         "stretch_bg_target": 0.10,             # where the GHS stretch should put the background (0..1)
         "final_bg_target": 0.11,               # final background level: neutral dark gray
         "black_point_sigma": 3.0,              # black point = background minus this many noise sigmas
@@ -86,7 +84,7 @@ PRESETS = {
         "linear_bp_sigma": 3.0,
         "ghs_B": 6.0,
         "ghs_HP": 0.75,                        # galaxies have bright cores, so protect highlights more
-        "ghs_hp_percentile": 99.5,             # auto highlight protection: brightest 0.5 % (galaxy core and stars)
+        "ghs_hp_percentile": 99.5,             # only with --hp auto
         "stretch_bg_target": 0.09,
         "final_bg_target": 0.10,
         "black_point_sigma": 3.0,
@@ -119,14 +117,13 @@ CORE_FEATHER_GAIN = 2.0        # how far the softened edge reaches outward (high
 CORE_GHS_HP = 0.6              # after a core blend, GHS highlight protection is lowered to this (keeps the core's detail)
 # --denoise strong: for short, moonlit or Alt-Az stacks with grainy or streaky (walking) noise
 STRONG_DENOISE = {
-    "graxpert_denoise_strength": 0.8,  # GraXpert AI denoise strength (normal is 0.35 to 0.4)
-    "denoise_mod": 1.0,                # Siril NL-Bayes at full strength (used when GraXpert isn't installed)
-    "bg_darker": 0.01,                 # background lands 0.01 darker, so leftover noise near black shows less
+    "graxpert_denoise_strength": 0.6,  # GraXpert AI denoise strength (normal is 0.35 to 0.4; higher gets blotchy)
+    "denoise_mod": 0.9,                # Siril NL-Bayes strength (used when GraXpert isn't installed)
     "black_point_noise_keep": 0.25,    # black points are set as if a quarter of the original noise were left,
                                        # like after a normal denoise, so the background isn't clipped harder
-    "saturation_bg_factor": 2.0,       # only clearly bright areas get saturation, so noise doesn't turn colorful
 }
-DENOISE_PROTECT = (0.3, 0.7)   # above 0.7 of full scale the un-denoised data is kept (saturated star cores)
+DENOISE_PROTECT = (0.80, 0.95)  # fractions of the image's clipping level: above 0.95 the un-denoised data is kept
+                                # (saturated star cores), fading in from 0.80. Never reaches the sky or the nebula.
 GHS_D_PROBES = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 7.0, 8.0, 9.0, 10.0]
 
 MAC_SIRIL_CLI = [
@@ -631,9 +628,9 @@ def main():
     ap.add_argument("--no-denoise", action="store_true", help="same as --denoise off")
     ap.add_argument("--saturation", type=float, help="override the preset saturation (0.3 = +30 %%)")
     ap.add_argument("--background", type=float, help="override the final background level (0.11 = dark gray)")
-    ap.add_argument("--hp", type=float,
-                    help="fixed GHS highlight protection instead of the automatic one (lower keeps bright cores and "
-                         "stars from turning white, e.g. 0.6)")
+    ap.add_argument("--hp",
+                    help="GHS highlight protection, a number such as 0.6 (lower keeps bright cores and stars from "
+                         "turning white), or 'auto' to set it from the image (experimental)")
     ap.add_argument("--flip", choices=["auto", "on", "off"], default="auto",
                     help="flip top to bottom so north is up; 'auto' flips unless the FITS says ROWORDER=BOTTOM-UP. Use 'off' for files stacked in Siril")
     ap.add_argument("--keep-work", action="store_true", help="keep intermediate files and logs (always kept on error)")
@@ -660,17 +657,20 @@ def main():
         P["saturation"] = args.saturation
     if args.background is not None:
         P["final_bg_target"] = args.background
+    hp_auto = False
     if args.hp is not None:
-        P["ghs_HP"] = args.hp
+        if args.hp.strip().lower() == "auto":
+            hp_auto = True
+        else:
+            try:
+                P["ghs_HP"] = float(args.hp)
+            except ValueError:
+                raise FlowError(f"--hp takes a number such as 0.6, or 'auto' (got '{args.hp}')")
     if args.no_denoise:
         args.denoise = "off"
     if args.denoise == "strong":
         P["graxpert_denoise_strength"] = STRONG_DENOISE["graxpert_denoise_strength"]
         P["denoise_mod"] = STRONG_DENOISE["denoise_mod"]
-        P["saturation_bg_factor"] = max(P["saturation_bg_factor"], STRONG_DENOISE["saturation_bg_factor"])
-        if args.background is None:
-            P["final_bg_target"] -= STRONG_DENOISE["bg_darker"]
-            P["stretch_bg_target"] -= STRONG_DENOISE["bg_darker"]
 
     inst = str(hdr.get("INSTRUME", "")) + " " + str(hdr.get("TELESCOP", ""))
     sensor = args.sensor or ("ZWO Seestar S30" if "S30" in inst else DEFAULT_SENSOR)
@@ -718,7 +718,7 @@ def main():
             shutil.copyfile(src, os.path.join(wd, "00_main.fit"))
             prepared = "00_main"
         prepared = blend_core(S, wd, prepared, infos[0], stack_info(core_src), note)
-        if prepared == "00_hdr" and args.hp is None:
+        if prepared == "00_hdr" and (args.hp is None or hp_auto):
             P["ghs_HP"] = min(P["ghs_HP"], CORE_GHS_HP)
             note(f"Highlight protection lowered to HP={P['ghs_HP']} so the recovered core keeps its detail")
 
@@ -819,15 +819,20 @@ def main():
         # Denoisers treat the flat, saturated tops of bright stars as defects and fill them in, which leaves
         # dark holes or rings in star cores. Bright areas have almost no visible noise, so blend the original
         # back in there, fading in smoothly between the two levels below.
-        lo, hi = DENOISE_PROTECT
+        _, plog = S.run("pre_stats", ["load 04_pre", "stat"])
+        pst = parse_stats(plog)[-1]
+        sat = max(v[2] for v in pst.values())
+        sky = max(v[0] for v in pst.values())
+        lo = max(DENOISE_PROTECT[0] * sat, sky + 0.5 * (sat - sky))
+        hi = max(DENOISE_PROTECT[1] * sat, lo + 0.01)
         S.run("denoise_protect", [
             "load 04_linear",
             f'pm "$04_pre$*min(1,max(0,($04_pre$-{fmt(lo)})/{fmt(hi - lo)})) + '
             f'$04_linear$*(1-min(1,max(0,($04_pre$-{fmt(lo)})/{fmt(hi - lo)})))" -nosum',
             "save 04_linear",
         ])
-        note(f"Bright star cores protected from noise reduction (original data used above {hi:g}, "
-             f"blended from {lo:g})")
+        note(f"Saturated star cores protected from noise reduction (original data above {hi:.3f}, "
+             f"blended from {lo:.3f}, clipping level {sat:.3f})")
 
     # 5. Optional StarNet ------------------------------------------------------------------------------
     use_starnet = False
@@ -886,9 +891,9 @@ def main():
 
     # Highlight protection (GHS HP): above HP the stretch turns into a gentle straight line, so star halos and
     # the brightest nebula keep their gradations instead of piling up at pure white.
-    if args.hp is not None:
-        hp = args.hp
-        hp_how = "fixed with --hp"
+    if not hp_auto:
+        hp = P["ghs_HP"]
+        hp_how = "fixed with --hp" if args.hp is not None else "preset"
     else:
         pct = P["ghs_hp_percentile"]
         p_lum = luminance_percentile(os.path.join(wd, base + ".fit"), pct)

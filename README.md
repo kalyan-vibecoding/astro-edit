@@ -2,13 +2,14 @@
 
 Seestar Flow takes one stacked Seestar FITS, or several nights of the same target, and gives you finished files, with no Siril menus to click. It runs Siril in the background and follows the same recipe we use by hand: trim, gradient removal, plate solve, SPCC color calibration, noise reduction, a gentle stretch, a neutral dark-gray background, light saturation, and two exports.
 
-## What's new (Dec 28)
+## What's new (Dec 29)
 
-- **Bright stars stay round glows.** The GHS stretch now sets its highlight protection from your image, so Alnitak and other big stars, and bright areas like the Flame, keep their gradations instead of turning into hard white disks. Truly clipped star centers still stay white, because the camera recorded no detail there.
-- **Fixed dark holes in star cores.** Noise reduction used to fill the saturated centers of bright stars with dark pixels. The flow now keeps the original data in those cores.
-- **Strong noise cleanup** for short, moonlit or Alt-Az stacks: `--denoise strong`, or pick it in the launcher.
+- **The look is back to Dec 28.** The Dec 28 update made the nebula flat and the background speckled. The default stretch and noise reduction now give the same result as before that update.
+- **Fixed dark holes in star cores.** Noise reduction used to fill the saturated centers of bright stars with dark pixels. The flow now keeps the original data in those centers only, right at the clipping level.
+- **Strong noise cleanup** for short, moonlit or Alt-Az stacks: `--denoise strong`, or pick it in the launcher. It smooths more and otherwise looks the same as Normal.
 - **Nights are weighted by total exposure time**, so 40 min of 20 s subs counts the same as 40 min of 10 s subs.
 - **Soft stars with StarNet.** When StarNet is set up, the stars go back smaller and softer, with a faint glow around bright ones. See "Soft stars with StarNet" below for the setup.
+- `--hp auto` keeps the Dec 28 experiment (highlight protection set from the image). It is off by default.
 
 What you get, in a folder named `<your file>_siril_flow` next to the FITS (or `<first file>_<N>nights_siril_flow` when you combine several nights):
 
@@ -77,7 +78,7 @@ Useful options:
 - `--core FILE` blends a short-exposure stack into the clipped bright core.
 - `--equal-weights` gives every night the same weight instead of weighting by total exposure time.
 - `--denoise strong` cleans noise harder, for short, moonlit or Alt-Az stacks. `--denoise off` skips noise reduction.
-- `--hp 0.6` fixes the stretch's highlight protection at one value instead of setting it from your image. Lower keeps bright cores and stars from turning white.
+- `--hp 0.6` sets the stretch's highlight protection. Lower keeps bright cores and stars from turning white. `--hp auto` sets it from the image (experimental: it can make the nebula look flat).
 
 - `--deconv` adds mild sharpening (Richardson-Lucy deconvolution). Try it on galaxies with good seeing.
 - `--saturation 0.2` sets saturation to +20 %, overriding the preset.
@@ -131,9 +132,9 @@ The short stack should be the same target with roughly the same framing. Fifteen
 1. **Prepare and trim.** Copies your file, switches to 32-bit precision, and trims the ragged edges that stacking leaves (black strips and rotated corners from alt-az tracking). It always trims at least 1 % per side.
 2. **Gradient removal.** Light pollution and the moon make one side of the sky brighter. This models that glow and subtracts it. For nebulae it only removes a straight tilt, so it cannot eat faint nebulosity that fills the frame.
 3. **Plate solve and SPCC.** Siril matches your stars to a catalogue to learn exactly where the scope pointed. SPCC (Spectrophotometric Color Calibration) then compares your star colors with the measured spectra of the same stars from the Gaia satellite, using the Seestar S50 Pro's sensor curve and, for nebula shots, the Seestar LP filter's curve. This is what makes the color scientifically true rather than guessed.
-4. **Linear clean-up.** Optional green removal (on for galaxies, off for nebulae, where teal OIII is real signal), optional deconvolution, then noise reduction while the data is still linear. The saturated centers of bright stars are kept as they were, because noise reduction would fill them with dark pixels.
+4. **Linear clean-up.** Optional green removal (on for galaxies, off for nebulae, where teal OIII is real signal), optional deconvolution, then noise reduction while the data is still linear. The saturated centers of bright stars (only pixels at 80 % or more of the clipping level) are kept as they were, because noise reduction would fill them with dark pixels.
 5. **StarNet (optional).** Separates the stars from the nebula, so the nebula can be stretched on its own. At the end the stars get their own gentle stretch, a slight softening, and a faint glow, and go back on top.
-6. **Stretch and tone.** "Linear" data looks almost black because faint light is packed into the darkest values. The stretch spreads it out. The flow uses GHS (Generalized Hyperbolic Stretch), which lifts faint detail while protecting bright cores and stars. Its highlight protection is set from your image: the brightest 0.2 % of pixels (0.5 % for galaxies), mostly star halos and the brightest nebula, get a gentle straight-line stretch, so they keep their shape instead of piling up at white. It tests several strengths and picks the one that lands the sky at the preset level, then sets a black point and a dark-gray background with the same curve on all three colors, so SPCC's balance stays intact. Last comes a gentle saturation boost that skips the background, so noise does not turn colorful.
+6. **Stretch and tone.** "Linear" data looks almost black because faint light is packed into the darkest values. The stretch spreads it out. The flow uses GHS (Generalized Hyperbolic Stretch), which lifts faint detail while protecting bright cores and stars (highlight protection `ghs_HP`). It tests several strengths and picks the one that lands the sky at the preset level, then sets a black point and a dark-gray background with the same curve on all three colors, so SPCC's balance stays intact. Last comes a gentle saturation boost that skips the background, so noise does not turn colorful.
 7. **Exports.** The print TIFF gets lifted shadows, because metal prints show dark tones darker than a screen. The social JPG is cropped 4:5 around the center (the Seestar centers your target) and resized to 1080x1350.
 
 Before step 1, only when you ask for them, come the night combine and the core blend described above.
@@ -148,8 +149,7 @@ All the numbers live at the top of `seestar_flow.py`, in `PRESETS`, each with a 
 | --- | --- | --- | --- | --- |
 | `final_bg_target` | 0.11 | 0.10 | lighten the sky | darken the sky |
 | `saturation` | 0.30 | 0.25 | add color | keep it subtle |
-| `ghs_hp_percentile` | 99.8 | 99.5 | protect fewer pixels, brighter highlights | protect more of the bright areas (softer stars, duller bright nebula) |
-| `ghs_HP` | 0.85 | 0.75 | upper limit for the automatic protection | protect a blown core (try 0.6 for M31 or M42) |
+| `ghs_HP` | 0.85 | 0.75 | brighten bright areas | protect a blown core (try 0.6 for M31 or M42) |
 | `ghs_B` | 4 | 6 | concentrate contrast near the sky | spread the stretch more evenly |
 | `denoise_mod` | 0.75 | 0.7 | smooth more | keep more grain and detail |
 | `print_bg_target` | 0.17 | 0.16 | lift print shadows more | lift them less |
@@ -161,7 +161,7 @@ When a change works well for a target, tell me, and I will add it to our recipe 
 
 ## Grainy or streaky stacks
 
-Short stacks, moonlit nights and Alt-Az sessions without dithering often show grain, or diagonal streaks called walking noise. Pick **Strong** noise cleanup in the launcher, or add `--denoise strong`. It runs GraXpert's AI denoise at 0.8 instead of 0.4 (or Siril's at full strength without GraXpert), puts the background a little darker, and keeps saturation off the background. It smooths grain well. It softens streaks but cannot erase them, because they are a pattern in the data, not random noise. The real fix is at capture: turn on dithering if your Seestar app offers it, use EQ mode with 20 s subs, and combine more nights.
+Short stacks, moonlit nights and Alt-Az sessions without dithering often show grain, or diagonal streaks called walking noise. Pick **Strong** noise cleanup in the launcher, or add `--denoise strong`. It runs GraXpert's AI denoise at 0.6 instead of 0.4 (or Siril's at 0.9 instead of 0.75 without GraXpert), and keeps the background and colors the same as Normal. It smooths grain. It softens streaks but cannot erase them, because they are a pattern in the data, not random noise. The real fix is at capture: turn on dithering if your Seestar app offers it, use EQ mode with 20 s subs, and combine more nights.
 
 ## Soft stars with StarNet
 
