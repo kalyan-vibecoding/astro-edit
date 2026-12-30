@@ -14,7 +14,13 @@ Seestar Flow takes one stacked Seestar FITS, or several nights of the same targe
 python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO Seestar S50"
 ```
 
-## What's new (Dec 29)
+## What's new (Dec 30)
+
+- **LP and LP-off nights in one picture.** Pick your LP (dual-band) stacks and your LP-off (IR-cut) stacks together. The flow combines each kind on its own, then adds the LP's glowing gas (H-alpha red, OIII teal) to the natural colors of the LP-off image. Stars, dust and reflection nebulae keep their LP-off colors. See "LP and LP-off together" below.
+- **Mix any nights.** One pick takes every stack of a target: any sub exposure (10 s, 20 s, 30 s or more), EQ and Alt-Az nights, LP on and off. Nights that are turned against each other (Alt-Az next to EQ) no longer stop the run with "The output sequence is too small". All nights are lined up on one night's stars and cropped to the area they all cover.
+- **Clearer core question.** The second question in the launcher is only for repairing a burned-out bright core, such as M42's. It is not for adding nights or exposures, which all go in the first pick.
+
+## Earlier (Dec 29)
 
 - **The look is back to Dec 28.** The Dec 28 update made the nebula flat and the background speckled. The default stretch and noise reduction now give the same result as before that update.
 - **Fixed dark holes in star cores.** Noise reduction used to fill the saturated centers of bright stars with dark pixels. The flow now keeps the original data in those centers only, right at the clipping level.
@@ -24,7 +30,7 @@ python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO 
 - **No false filter warning.** Files named like `DSO_Stacked_372_..._10.0s_20261228_...` have no filter in the name. The flow used to read the date as the filter and warn that your nights had different filters. A missing filter now counts as unknown, with no warning.
 - `--hp auto` keeps the Dec 28 experiment (highlight protection set from the image). It is off by default.
 
-What you get, in a folder named `<your file>_siril_flow` next to the FITS (or `<first file>_<N>nights_siril_flow` when you combine several nights):
+What you get, in a folder named `<your file>_siril_flow` next to the FITS (or `<first file>_<N>nights_siril_flow` when you combine several nights, or `<first file>_lp_color_blend_siril_flow` when you mix LP and LP-off stacks):
 
 | File | What it is |
 | --- | --- |
@@ -67,8 +73,8 @@ Tip: to copy the path of any file or folder, right-click it in Finder, hold the 
 
 Double-click `Seestar Flow.command`. It asks four things:
 
-1. **Your stacked FITS.** Pick one file. For several nights of the same target and exposure, hold Command and click each night's file in the same window.
-2. **A short-exposure stack for the bright core.** If you also shot short subs of the same target (for example 10 s for M42's core), press Pick core stack and choose that file. Otherwise press Skip.
+1. **Your stacked FITS.** Pick every stack of the target in this one window: hold Command and click each file. Any nights, any sub exposure, LP on or off, EQ or Alt-Az. The flow sorts them by filter and lines them up itself.
+2. **A short stack for a burned-out core.** Only for a target whose bright core clips to flat white, such as M42: press Pick core stack and choose one short-exposure stack (for example 10 s subs) that is used for the core only. Otherwise press No. This is not the place to add nights or exposures.
 3. **What you shot:**
 
 - **Nebula / LP filter**: emission nebulae such as California, Heart, Flaming Star, M42.
@@ -77,7 +83,7 @@ Double-click `Seestar Flow.command`. It asks four things:
 
 4. **Noise cleanup:** **Normal** for most nights. **Strong** for short stacks, moonlit nights or Alt-Az stacks that look grainy or show diagonal streaks.
 
-If you pick one file and press Skip, it runs exactly as before. A Terminal window shows the seven steps. When it finishes, the results folder opens. A typical Seestar file takes under a minute, or a little longer with deconvolution or StarNet.
+If you pick one file and press No, it runs exactly as before. A Terminal window shows the seven steps. When it finishes, the results folder opens. A typical Seestar file takes under a minute, or a little longer with deconvolution or StarNet.
 
 You can also run it from Terminal, which lets you add options. Type `cd` and a space, drag your SirilFlow folder into Terminal, and press Return. Then run a line like the second one below:
 
@@ -86,10 +92,11 @@ cd /path/to/your/SirilFlow
 python3 seestar_flow.py ~/Desktop/Stacked_California.fit --preset nebula
 ```
 
-Several nights, or a core stack, from Terminal:
+Several nights, LP and LP-off together, or a core stack, from Terminal:
 
 ```
 python3 seestar_flow.py night1.fit night2.fit night3.fit --preset nebula
+python3 seestar_flow.py Stacked_370_X_10.0s_LP_a.fit Stacked_102_X_20.0s_IRCUT_b.fit Stacked_101_X_10.0s_IRCUT_c.fit
 python3 seestar_flow.py Stacked_208_M42_20s.fit --core Stacked_90_M42_10s.fit --preset nebula
 ```
 
@@ -97,6 +104,8 @@ Useful options:
 
 - `--core FILE` blends a short-exposure stack into the clipped bright core.
 - `--equal-weights` gives every night the same weight instead of weighting by total exposure time.
+- `--lp-strength 0.6` adds less of the LP's glowing gas in an LP plus LP-off run (1 is the default, 0 gives the LP-off colors only).
+- `--blend off` averages LP and LP-off stacks as one, like older versions (not recommended, the colors come out wrong).
 - `--denoise strong` cleans noise harder, for short, moonlit or Alt-Az stacks. `--denoise off` skips noise reduction.
 - `--hp 0.6` sets the stretch's highlight protection. Lower keeps bright cores and stars from turning white. `--hp auto` sets it from the image (experimental: it can make the nebula look flat).
 
@@ -125,15 +134,30 @@ Drag the file into Terminal in place of `/path/to/...` so the path is filled in 
 
 ## Several nights of one target
 
-Say you shoot the California Nebula for five nights with 20 s subs, and the Seestar saves one stack per night. Pick all five files at once and the flow:
+Say you shoot the California Nebula for five nights, some with 10 s subs and some with 20 s, some in EQ mode and some in Alt-Az, and the Seestar saves one stack per night. Pick all five files at once and the flow:
 
-1. Works out each night's total exposure time: frames times sub length, read from the Seestar file name (`Stacked_<frames>_<target>_<exposure>s_...`). If a file has a different name, it looks in the FITS header (STACKCNT and EXPTIME, or LIVETIME). If the exposure time of any night is unknown, it weighs by frame count, and if that is unknown too, it gives every night the same weight.
-2. Lines the nights up on their stars, so small shifts and rotation between nights don't matter. It keeps only the area all nights share.
-3. Matches each night's sky brightness, because the moon and haze change from night to night.
+1. Works out each night's total exposure time: frames times sub length, read from the Seestar file name (`Stacked_<frames>_<target>_<exposure>s_<filter>_...`). If a file has a different name, it looks in the FITS header (STACKCNT and EXPTIME, or LIVETIME). If the exposure time of any night is unknown, it weighs by frame count, and if that is unknown too, it gives every night the same weight.
+2. Lines every night up on the stars of the longest night, with one turn and shift each, so any rotation between nights is fine, even an Alt-Az night next to an EQ night. Then it crops all of them to the upright rectangle every night covers. When the nights are turned a lot against each other, that rectangle is smaller (a night turned about 30 degrees leaves roughly a third of the frame), and the Terminal says which file costs the most frame, in case you'd rather leave it out.
+3. Sorts the nights by filter (LP or LP-off) and matches each night's sky brightness, because the moon and haze change from night to night.
 4. Averages them, weighted by total exposure time, so a 60-minute night counts more than a 20-minute night, whatever the sub length. With three or more nights it also rejects odd pixels, such as satellite trails, that appear in only one night.
 5. Runs the normal seven steps on the combined image.
 
-It warns you, but still runs, if the files have different targets, exposures or filters. Combining the raw frames of every night in Siril is a little better than combining the nightly stacks, but this is close and much simpler.
+Different sub exposures are fine: each night is weighted by its total time, not its sub length. It warns you, but still runs, if the files have different targets. LP and LP-off stacks are never averaged together. They get the color blend in the next section. Combining the raw frames of every night in Siril is a little better than combining the nightly stacks, but this is close and much simpler.
+
+## LP and LP-off together
+
+The Seestar LP filter passes mainly two narrow colors of glowing gas: H-alpha (red) and OIII (teal). It shows emission nebulae with much more contrast, but stars, dust and reflection nebulae lose their natural colors. LP-off (IR-cut) stacks have the natural colors but show the gas faintly. Pick both kinds in the first window and the flow uses each for what it does best:
+
+1. All stacks are lined up and cropped together, as above. Then the LP-off nights are combined into one image and the LP nights into another.
+2. The LP-off image gets the normal trim, gradient removal and SPCC color calibration. Its colors are the colors of the final picture.
+3. The LP image gets the same trim and gradient removal. It needs no SPCC of its own, because its brightness in each color channel is matched to the LP-off image on the stars. Stars give out a smooth spread of light (continuum), which both filters see in the same proportions.
+4. With the LP image on the LP-off scale, whatever LP shows beyond the LP-off continuum is the light of the glowing gas, in the color the camera really records it: red for H-alpha, teal for OIII. That gas layer is added to the LP-off image. Pixel noise below one sigma of the gas layer is left out, so the sky stays clean and neutral.
+5. Star cores get no gas layer (the gas around them is filled in from the surroundings), so stars keep their LP-off colors and get no colored rings.
+6. Then the usual noise reduction, StarNet, stretch and exports run on the blended image.
+
+At the default `--lp-strength 1`, the nebula stands out from the stars as much as it does in the LP stack. Lower it, for example `--lp-strength 0.6`, for a more natural balance. The report lists the star-matched scale for each color channel and how many star pixels kept pure LP-off color.
+
+For the largest shared frame, shoot the LP and LP-off nights in the same mode (EQ) with the same framing.
 
 ## A short-exposure stack for a bright core
 
@@ -157,7 +181,7 @@ The short stack should be the same target with roughly the same framing. Fifteen
 6. **Stretch and tone.** "Linear" data looks almost black because faint light is packed into the darkest values. The stretch spreads it out. The flow uses GHS (Generalized Hyperbolic Stretch), which lifts faint detail while protecting bright cores and stars (highlight protection `ghs_HP`). It tests several strengths and picks the one that lands the sky at the preset level, then sets a black point and a dark-gray background with the same curve on all three colors, so SPCC's balance stays intact. Last comes a gentle saturation boost that skips the background, so noise does not turn colorful.
 7. **Exports.** The print TIFF gets lifted shadows, because metal prints show dark tones darker than a screen. The social JPG is cropped 4:5 around the center (the Seestar centers your target) and resized to 1080x1350.
 
-Before step 1, only when you ask for them, come the night combine and the core blend described above.
+Before step 1, only when you ask for them, come the night combine and the core blend described above. With LP and LP-off stacks together, steps 1 and 2 run for each kind, SPCC runs on the LP-off image, and the color blend described above replaces the end of step 3.
 
 If plate solving fails (no internet, or very few stars), the flow does not stop. It neutralizes the background color instead and says clearly in the report that star colors were not calibrated.
 

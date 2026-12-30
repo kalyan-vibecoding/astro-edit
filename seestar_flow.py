@@ -7,13 +7,18 @@ Seestar Flow: one-command Siril processing for a stacked Seestar FITS.
     python3 seestar_flow.py Stacked_M33.fit --preset galaxy # galaxy, cluster or anything without the LP filter
     python3 seestar_flow.py night1.fit night2.fit night3.fit  # several nights of one target, combined first
     python3 seestar_flow.py Stacked_M42_20s.fit --core Stacked_M42_10s.fit  # short stack fills the clipped core
+    python3 seestar_flow.py lp_night1.fit lp_night2.fit ircut_night1.fit    # LP and LP-off nights: color blend
 
 Needs Siril 1.4.0 or newer (tested with 1.4.2). Uses only the Python standard library,
 so the Mac's own python3 is enough (macOS blocks Siril's bundled one).
 
 Steps, in order:
-  0. Only when asked: combine several nightly stacks (star registration, weighted by total exposure time),
-     then blend a short-exposure stack into the clipped core (HDR style, on linear data).
+  0. Only when asked: line several nightly stacks up on one night's stars (any rotation, so EQ and Alt-Az
+     nights mix) and crop them to the area they all cover, sort them by filter, combine each filter's nights
+     (weighted by total exposure time, any sub exposure), then blend a short-exposure stack into the clipped
+     core (HDR style, on linear data).
+     With LP and LP-off (IR-cut) stacks together, steps 1 to 3 run for each filter, then the LP's emission-line
+     light (H-alpha, OIII) is added to the LP-off image's natural colors, matched on the stars.
   1. Copy the file, convert to 32-bit, trim the ragged stacking edges.
   2. Background (light pollution gradient) removal: GraXpert AI if installed, else Siril subsky.
   3. Plate solve + SPCC (photometric color calibration against Gaia star spectra).
@@ -409,6 +414,11 @@ def _same(values):
     return len(vals) <= 1
 
 
+def is_lp(info):
+    """True for a stack shot with the Seestar LP (dual-band) filter, from the file name or the FITS FILTER."""
+    return "LP" in str(info.get("filter") or "").upper()
+
+
 def describe(info):
     bits = [f"{info['frames']} frames ({info['frames_from']})" if info["frames"] else "frame count unknown"]
     if info["exp"]:
@@ -425,16 +435,78 @@ def fmt_minutes(seconds):
     return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
 
 
-def combine_nights(S, wd, infos, equal_weights, note):
-    """Register several nightly stacks on their stars and average them, weighted by total exposure time
-    (frames x sub exposure), falling back to frame count, then to equal weights.
-    Returns the name (in wd) of the combined linear 32-bit FITS."""
-    for what, key in (("targets", "target"), ("sub exposures", "exp"), ("filters", "filter")):
+def align_nights(S, wd, infos, note):
+    """Line every nightly stack up on the first one's stars (any rotation, so EQ and Alt-Az nights mix),
+    then crop all of them to the upright rectangle they all cover. Returns (aligned file names in wd,
+    the infos that made it). Nights that can't be matched on stars are left out with a warning."""
+    d = os.path.join(wd, "align")
+    os.makedirs(d)
+    lines = ["set32bits", "cd align"]
+    for k, info in enumerate(infos, 1):
+        shutil.copyfile(info["path"], os.path.join(d, f"a{k:02d}.fit"))
+    lines += ["link al", "setref al 1",
+              "register al -interp=lanczos4"]       # every night warped onto the first night's framing
+    ok, log = S.run("align_nights", lines, allow_fail=True)
+    regs, kept = [], []
+    for k, info in enumerate(infos, 1):
+        rp = os.path.join(d, f"r_al_{k:05d}.fit")
+        if os.path.isfile(rp):
+            regs.append(rp)
+            kept.append(info)
+        elif k == 1:
+            tail = "\n".join(l for l in log.splitlines() if l.startswith("log:"))[-1200:]
+            raise FlowError("Lining the nights up on their stars failed. Last lines:\n" + tail)
+        else:
+            note(f"WARNING: {info['name']} could not be matched on stars and was left out "
+                 "(wrong target, clouds, or too few stars).")
+    if len(regs) < 2:
+        raise FlowError("Only one night could be matched on stars, so there is nothing to combine.")
+    rots = [abs(float(m)) for m in re.findall(r"rotation:\s*([+-]?[\d.]+)\s*deg", log)]
+    turn = max(rots) if rots else 0.0
+    grids = [_valid_grid(p, 4) for p in regs]
+    rect, frac = common_rect(None, grids=grids)
+    if not rect or frac < 0.05:
+        raise FlowError("The nights overlap too little to combine (less than 5 % of the frame). "
+                        "Were they all framed on the same target?")
+    x, y, cw, chh = rect
+    note(f"Lined up {len(regs)} nights on their stars against {kept[0]['name']}"
+         + (f" (turned up to {turn:.1f} deg between nights)" if turn >= 0.5 else "")
+         + f"; all cropped to the area every night covers, {cw}x{chh} px ({100 * frac:.0f} % of the frame)")
+    if frac < 0.5:
+        note("WARNING: that shared area is small because the nights were framed or turned differently "
+             "(for example Alt-Az and EQ nights). Shooting every night in the same mode keeps more of the frame.")
+        # say which night costs the most frame, so it can be left out of a rerun if the frame matters more
+        best = None
+        for k in range(1, len(regs)):
+            if sum(1 for i in kept if is_lp(i) == is_lp(kept[k])) < 2:
+                continue                  # the only stack of its filter: leaving it out would lose that filter
+            _r, f_k = common_rect(None, grids=grids[:k] + grids[k + 1:])
+            if _r and (best is None or f_k > best[1]):
+                best = (k, f_k)
+        if best and best[1] > frac + 0.15:
+            note(f"Tip: without {kept[best[0]]['name']} the shared area would be {100 * best[1]:.0f} % of the frame. "
+                 "Leave that file out of the pick if you'd rather keep more sky than its exposure time.")
+    lines, names = ["cd align"], []
+    for k in range(1, len(regs) + 1):
+        rn = os.path.splitext(os.path.basename(regs[k - 1]))[0]
+        names.append(f"al_{k:02d}")
+        lines += [f"load {rn}", f"crop {x} {y} {cw} {chh}", f"save ../al_{k:02d}"]
+    S.run("align_crop", lines)
+    return names, kept
+
+
+def stack_group(S, wd, names, infos, equal_weights, note, prefix="", tag=""):
+    """Average nights that are already lined up, weighted by total exposure time (frames x sub exposure),
+    falling back to frame count, then to equal weights. Returns the name (in wd) of the result."""
+    if len(names) == 1:
+        return names[0]
+    for what, key in (("targets", "target"), ("filters", "filter")):
         if not _same(i[key] for i in infos):
             vals = ", ".join(str(i[key]) for i in infos)
-            note(f"WARNING: the files have different {what} ({vals}). Combining anyway; check the result.")
-    for i in infos:
-        note("Night " + describe(i))
+            note(f"WARNING{tag}: the files have different {what} ({vals}). Combining anyway; check the result.")
+    if not _same(i["exp"] for i in infos):
+        note(f"Sub exposures differ{tag}: " + ", ".join(f"{fmt(i['exp'])} s" if i["exp"] else "unknown" for i in infos)
+             + ". That's fine, because each night's brightness is matched before averaging.")
     # Siril's -weight=nbstack weighs each file by its STACKCNT keyword, so we write the weight there:
     # total seconds when every night's exposure is known, else frame count.
     if all(i["total"] for i in infos):
@@ -445,54 +517,43 @@ def combine_nights(S, wd, infos, equal_weights, note):
         wkind, wvals = None, None
     use_weights = bool(wkind) and not equal_weights and len(set(wvals)) > 1
     if equal_weights:
-        note("Weights: equal (--equal-weights)")
+        note(f"Weights{tag}: equal (--equal-weights)")
     elif not wkind:
-        note("Weights: equal, because the exposure time and frame count of at least one file are unknown")
+        note(f"Weights{tag}: equal, because the exposure time and frame count of at least one file are unknown")
     elif not use_weights:
-        note(f"Weights: equal (every night has the same {wkind})")
+        note(f"Weights{tag}: equal (every night has the same {wkind})")
     else:
         tot = sum(wvals)
         if wkind == "frame count":
-            note("Weights: by frame count, because the exposure time of at least one file is unknown")
-        note(f"Weights: by {wkind} (" + ", ".join(f"{100 * v / tot:.0f} %" for v in wvals) + ")")
+            note(f"Weights{tag}: by frame count, because the exposure time of at least one file is unknown")
+        note(f"Weights{tag}: by {wkind} (" + ", ".join(f"{100 * v / tot:.0f} %" for v in wvals) + ")")
 
-    d = os.path.join(wd, "nights")
-    os.makedirs(d)
-    lines = ["set32bits", "cd nights"]
-    for k, info in enumerate(infos, 1):
-        shutil.copyfile(info["path"], os.path.join(d, f"n{k:02d}.fit"))
-        lines += [f"load n{k:02d}", f"update_key STACKCNT {wvals[k - 1] if use_weights else 1}", f"save n{k:02d}"]
-    rej = "w 3 3" if len(infos) >= 3 else "none"
+    ndir, out = f"{prefix}nights", f"{prefix}00_combined"
+    os.makedirs(os.path.join(wd, ndir))
+    lines = ["set32bits"]
+    for k, nm in enumerate(names, 1):
+        lines += [f"load {nm}", f"update_key STACKCNT {wvals[k - 1] if use_weights else 1}", f"save {ndir}/n{k:02d}"]
+    rej = "w 3 3" if len(names) >= 3 else "none"
     weight = " -weight=nbstack" if use_weights else ""
-    lines += [
-        "link night",
-        "register night -2pass",                       # picks the best night as reference, matches stars
-        "seqapplyreg night -framing=min -interp=lanczos4",  # keep only the area all nights share
-        f"stack r_night rej {rej} -norm=addscale{weight} -32b -out=../00_combined",
-    ]
+    lines += [f"cd {ndir}", "link night",
+              f"stack night rej {rej} -norm=addscale{weight} -32b -out=../{out}"]
     # put the real totals back in the combined file's header (STACKCNT held the weights)
-    fix = ["load ../00_combined"]
+    fix = [f"load ../{out}"]
     if all(i["frames"] for i in infos):
         fix.append(f"update_key STACKCNT {sum(i['frames'] for i in infos)}")
     if all(i["total"] for i in infos):
         fix.append(f"update_key LIVETIME {sum(i['total'] for i in infos):.1f}")
     if len(fix) > 1:
-        lines += fix + ["save ../00_combined"]
-    ok, log = S.run("combine_nights", lines, allow_fail=True)
-    if not os.path.isfile(os.path.join(wd, "00_combined.fit")):
+        lines += fix + [f"save ../{out}"]
+    ok, log = S.run(f"{prefix}stack_nights", lines, allow_fail=True)
+    if not os.path.isfile(os.path.join(wd, out + ".fit")):
         tail = "\n".join(l for l in log.splitlines() if l.startswith("log:"))[-1200:]
-        raise FlowError("Combining the nights failed (registration or stacking). Last lines:\n" + tail)
-    m = re.search(r"(\d+) images have been stacked", log)
-    n = int(m.group(1)) if m else len(infos)
-    if n < len(infos):
-        note(f"WARNING: only {n} of {len(infos)} nights could be matched on stars and were combined.")
-    m = re.search(r"Saving FITS: file \.\./00_combined\.fit, \d layer\(s\), (\d+)x(\d+)", log)
-    size = f", common area {m.group(1)}x{m.group(2)} px" if m else ""
+        raise FlowError("Combining the nights failed (stacking). Last lines:\n" + tail)
     if all(i["total"] for i in infos):
-        note(f"Total exposure combined: {fmt_minutes(sum(i['total'] for i in infos))}")
-    note(f"Combined {n} nights: star registration, additive+scale normalization, "
-         f"{'winsorized rejection' if rej != 'none' else 'no rejection'}{size}")
-    return "00_combined"
+        note(f"Total exposure combined{tag}: {fmt_minutes(sum(i['total'] for i in infos))}")
+    note(f"Combined {len(names)} nights{tag}: additive+scale normalization, "
+         f"{'winsorized rejection' if rej != 'none' else 'no rejection'}")
+    return out
 
 
 def _median(v):
@@ -590,6 +651,209 @@ def blend_core(S, wd, main_name, main_info, core_info, note):
 
 
 # ---------------------------------------------------------------------------------------------
+# Common area: the largest upright rectangle that every (rotated, shifted) frame covers
+# ---------------------------------------------------------------------------------------------
+def _valid_grid(path, step, thr=None):
+    """Rows (file order) of 0/1 flags, every step-th pixel of the green plane: 1 where the frame has data.
+    thr None: above a quarter of the way from the darkest value to the median (like the edge trim)."""
+    hdr, off = read_fits_header(path)
+    plane = 1 if int(hdr.get("NAXIS", 2)) == 3 else 0
+    w, h, a = read_plane(path, hdr, off, plane)
+    if thr is None:
+        sample = sorted(a[::97])
+        vmin, med = sample[0], sample[len(sample) // 2]
+        thr = vmin + 0.25 * (med - vmin)
+    rows = []
+    for r in range(0, h, step):
+        rows.append([1 if v > thr else 0 for v in a[r * w:(r + 1) * w:step]])
+    return w, h, rows
+
+
+def common_rect(paths, step=4, margin=8, thresholds=None, grids=None):
+    """Largest upright rectangle covered by every file (same size), as (x, y_top, width, height) for Siril's crop
+    (y measured from the top of the displayed image), plus the fraction of the frame it keeps.
+    grids: already loaded (w, h, rows) per file, from _valid_grid, to skip reading the files again."""
+    if grids is None:
+        grids = [_valid_grid(p, step, thresholds[k] if thresholds else None) for k, p in enumerate(paths)]
+    grid, w, h = None, None, None
+    for pw, ph, rows in grids:
+        if grid is None:
+            grid, w, h = [list(r) for r in rows], pw, ph
+        else:
+            if (pw, ph) != (w, h):
+                raise FlowError("Internal error: registered frames have different sizes.")
+            grid = [[a & b for a, b in zip(ra, rb)] for ra, rb in zip(grid, rows)]
+    # Each frame's footprint is a (turned) rectangle, so fill every row between its first and last valid
+    # pixel, and every column the same way. Dark nebulae inside the frame then never count as missing.
+    for row in grid:
+        on = [c for c, v in enumerate(row) if v]
+        if on:
+            row[on[0]:on[-1] + 1] = [1] * (on[-1] + 1 - on[0])
+    ncol = len(grid[0])
+    for c in range(ncol):
+        on = [r for r in range(len(grid)) if grid[r][c]]
+        for r in range(on[0], on[-1] + 1) if on else ():
+            grid[r][c] = 1
+    heights = [0] * ncol
+    best = (0, 0, 0, 0, 0)        # area, first grid row, last grid row (incl.), first col, last col (excl.)
+    for gr, row in enumerate(grid):
+        for c in range(ncol):
+            heights[c] = heights[c] + 1 if row[c] else 0
+        stack = []
+        for c in range(ncol + 1):
+            hc = heights[c] if c < ncol else 0
+            start = c
+            while stack and stack[-1][1] >= hc:
+                start, hs = stack.pop()
+                area = hs * (c - start)
+                if area > best[0]:
+                    best = (area, gr - hs + 1, gr, start, c)
+            stack.append((start, hc))
+    if best[0] == 0:
+        return None, 0.0
+    _, g0, g1, c0, c1 = best
+    x0 = c0 * step + margin
+    x1 = (c1 - 1) * step - margin + 1
+    r0 = g0 * step + margin
+    r1 = g1 * step - margin + 1
+    if x1 - x0 < 64 or r1 - r0 < 64:
+        return None, 0.0
+    cw, chh = x1 - x0, r1 - r0
+    return (x0, h - r1, cw, chh), (cw * chh) / float(w * h)
+
+
+# ---------------------------------------------------------------------------------------------
+# LP plus broadband (LP-off) color blend
+# ---------------------------------------------------------------------------------------------
+LP_STAR_HP_SIGMA = 2.5          # high-pass scale (pixels) that keeps stars and drops smooth nebula, for star matching
+LP_STAR_FIT_SIGMA = 10          # star pixels used for matching: this many noise sigmas above the local background
+LP_STARMASK_SIGMA = 4           # star protection mask starts at this many sigmas
+LP_EXCESS_SMOOTH = 1.0          # light blur (pixels) on the emission-line layer before the noise threshold
+LP_EXCESS_THRESHOLD = 1.0       # emission-line layer: this many of its own noise sigmas are treated as noise
+LP_FILL_SIGMA = 6               # under star cores, the line layer is filled in from its surroundings (pixels)
+
+
+def _plane_sample(wd, name, stride):
+    p = os.path.join(wd, name + ".fit")
+    h_, off = read_fits_header(p)
+    return read_plane(p, h_, off, 0)[2][::stride]
+
+
+def _mad_sigma(v):
+    m = _median(v)
+    return 1.4826 * _median([abs(x - m) for x in v]), m
+
+
+def blend_lp_color(S, wd, bb_name, lp_name, strength, note):
+    """Add the emission-line light that the LP stack caught to the broadband (LP-off) image, in its real color.
+
+    Both inputs are linear, background-flattened 32-bit RGB, already lined up and cropped the same way.
+    The broadband image keeps its own SPCC colors, stars and dust. Each LP channel is put on the broadband scale
+    with the stars (stars are continuum light, which both filters see the same way). What is left over in LP
+    after the broadband continuum is taken away is the emission-line light (H-alpha in red, OIII and H-beta in
+    green and blue), seen through the same camera. strength 1 adds it so the nebula stands out from the stars
+    as much as it does in the LP stack. Stars get no line layer, so they keep their broadband color.
+    Writes 03_color.fit in wd and returns its (width, height)."""
+    hb, _ = read_fits_header(os.path.join(wd, bb_name + ".fit"))
+    hl, _ = read_fits_header(os.path.join(wd, lp_name + ".fit"))
+    cw, chh = int(hb["NAXIS1"]), int(hb["NAXIS2"])
+    if (int(hl["NAXIS1"]), int(hl["NAXIS2"])) != (cw, chh):
+        raise FlowError("Internal error: the LP and LP-off images are not the same size after lining up.")
+    S.run("lp_split", [f"load {bb_name}", "split bbR bbG bbB", f"load {lp_name}", "split lpR lpG lpB"])
+    med, mx = {}, {}
+    for n in ("bbR", "bbG", "bbB", "lpR", "lpG", "lpB"):
+        pth = os.path.join(wd, n + ".fit")
+        h_, off = read_fits_header(pth)
+        a = read_plane(pth, h_, off, 0)[2]
+        med[n], mx[n] = _median(a[::7]), max(a)
+
+    # high-pass images: stars stand out, smooth nebula and gradients drop out
+    hp = []
+    for n in ("bbR", "bbG", "bbB", "lpR", "lpG", "lpB"):
+        hp += [f"load {n}", "gauss 8", f"save {n}_s8", f'pm "${n}$-${n}_s8$" -nosum', f"save {n}_hp0",
+               f"gauss {fmt(LP_STAR_HP_SIGMA)}", f"save {n}_hp"]
+    S.run("lp_highpass", hp)
+    stride = 5
+    H = {n: _plane_sample(wd, n + "_hp", stride) for n in ("bbR", "bbG", "bbB", "lpR", "lpG", "lpB")}
+    O = {n: _plane_sample(wd, n, stride) for n in ("bbG", "lpG")}
+    sig = {n: _mad_sigma(H[n])[0] for n in H}
+    sat_bb, sat_lp = 0.5 * max(mx[c] for c in ("bbR", "bbG", "bbB")), 0.5 * max(mx[c] for c in ("lpR", "lpG", "lpB"))
+    idx = [i for i in range(len(H["bbG"]))
+           if H["bbG"][i] > LP_STAR_FIT_SIGMA * sig["bbG"] and H["lpG"][i] > LP_STAR_FIT_SIGMA * sig["lpG"]
+           and O["bbG"][i] < sat_bb and O["lpG"][i] < sat_lp]
+    if len(idx) < 100:
+        raise FlowError("Too few stars are bright in both stacks to match the LP colors to the LP-off colors "
+                        f"({len(idx)} star pixels). Blend skipped.")
+    # first guess from the star peaks (blurred, so small focus differences matter less) ...
+    k0 = {}
+    for c in "RGB":
+        ratios = [H["lp" + c][i] / H["bb" + c][i] for i in idx if H["bb" + c][i] > 3 * sig["bb" + c]]
+        if len(ratios) < 50:
+            raise FlowError(f"Too few stars in the {c} channel to match LP to LP-off. Blend skipped.")
+        k0[c] = _median(ratios)
+        if k0[c] <= 0:
+            raise FlowError("Star matching between LP and LP-off gave a nonsense scale. Blend skipped.")
+    # ... then the whole light of each star (sum over the star and its wings), which doesn't depend on how
+    # sharp each night was. Pixels whose LP light is far above continuum (nebula edges) are left out.
+    H0 = {n: _plane_sample(wd, n + "_hp0", stride) for n in ("bbR", "bbG", "bbB", "lpR", "lpG", "lpB")}
+    region = [i for i in range(len(H["bbG"]))
+              if H["bbG"][i] > 5 * sig["bbG"] and O["bbG"][i] < sat_bb and O["lpG"][i] < sat_lp
+              and H["lpR"][i] / k0["R"] < 2.0 * H["bbR"][i] + 3 * sig["bbR"]]
+    k = {}
+    for c in "RGB":
+        sb = sum(H0["bb" + c][i] for i in region)
+        sl = sum(H0["lp" + c][i] for i in region)
+        k[c] = sl / sb if sb > 0 and sl > 0 and len(region) >= 200 else k0[c]
+        if not 0.5 * k0[c] <= k[c] <= 2 * k0[c]:
+            k[c] = k0[c]
+    note(f"LP matched to LP-off on {len(idx) * stride} star pixels: LP continuum scale "
+         + ", ".join(f"{c} {k[c]:.3f}" for c in "RGB"))
+
+    # emission-line layer per channel: LP on the broadband scale minus the broadband continuum
+    tR, tB = LP_STARMASK_SIGMA * sig["bbG"], 2.5
+    lines = [
+        # star mask from the broadband image: star-like spots whose LP light is continuum-like (not a nebula edge)
+        f'pm "iif($bbG_hp$>{tR:.6g}, iif($lpR_hp$/{k["R"]:.6g} < {tB}*$bbR_hp$+{3 * sig["bbR"]:.6g}, 1, 0), 0)" -nosum',
+        "gauss 2.5", "save lp_m1",
+        'pm "min(1,3*$lp_m1$)" -nosum', "save lp_mask",
+        'pm "1-$lp_mask$" -nosum', "save lp_keep", f"gauss {fmt(LP_FILL_SIGMA)}", "save lp_keepb",
+    ]
+    for c in "RGB":
+        lines += [
+            f'pm "($lp{c}$-{med["lp" + c]:.6g})/{k[c]:.6g} - ($bb{c}$-{med["bb" + c]:.6g})" -nosum',
+            f"gauss {fmt(LP_EXCESS_SMOOTH)}", f"save lp_e{c}",
+            f'pm "$lp_e{c}$*$lp_keep$" -nosum', f"gauss {fmt(LP_FILL_SIGMA)}", f"save lp_f{c}",
+            f'pm "$lp_keep$*$lp_e{c}$ + $lp_mask$*($lp_f{c}$/max($lp_keepb$,0.05))" -nosum', f"save lp_x{c}",
+        ]
+    S.run("lp_excess", lines)
+    nmask = sum(1 for v in _plane_sample(wd, "lp_mask", stride) if v > 0.5) * stride
+    lines, info = [], []
+    for c in "RGB":
+        xs = _plane_sample(wd, f"lp_x{c}", stride)
+        s_c, m_c = _mad_sigma(xs)
+        t = LP_EXCESS_THRESHOLD * s_c
+        # line light above the noise only, then the frame's median taken back out so the sky stays neutral
+        kept = sorted(max(0.0, v - t) for v in xs)
+        off = kept[len(kept) // 2]
+        top = kept[min(len(kept) - 1, int(len(kept) * 0.9999))]
+        info.append((c, s_c, t, off, top))
+        lines += [f'pm "max(0,$lp_x{c}$-{t:.6g})" -nosum', f"save lp_t{c}"]
+    S.run("lp_threshold", lines)
+    D = max(1.0, max(mx["bb" + c] + strength * max(0.0, top - off) for c, _s, _t, off, top in info))
+    lines = []
+    for c, _s, _t, off, _top in info:
+        lines += [f'pm "min(1,max(0,($bb{c}$ + {strength:.4g}*($lp_t{c}$-{off:.6g}))/{D:.6g}))" -nosum',
+                  f"save lp_o{c}"]
+    lines += ["rgbcomp lp_oR lp_oG lp_oB -out=03_color -nosum",
+              "load 03_color", "icc_assign working", "save 03_color"]   # pixel math output has no color profile
+    S.run("lp_blend", lines)
+    note(f"LP emission-line layer (H-alpha red, OIII teal) added to the LP-off colors at strength {strength:g}; "
+         f"noise below {LP_EXCESS_THRESHOLD:g} sigma ignored; about {nmask} star pixels keep pure LP-off color"
+         + (f"; whole image scaled by 1/{D:.3f} to stay in range" if D > 1 else ""))
+    return cw, chh
+
+
+# ---------------------------------------------------------------------------------------------
 # Main flow
 # ---------------------------------------------------------------------------------------------
 def coords_from_header(hdr):
@@ -635,6 +899,12 @@ def main():
                          "turning white), or 'auto' to set it from the image (experimental)")
     ap.add_argument("--flip", choices=["auto", "on", "off"], default="auto",
                     help="flip top to bottom so north is up; 'auto' flips unless the FITS says ROWORDER=BOTTOM-UP. Use 'off' for files stacked in Siril")
+    ap.add_argument("--blend", choices=["auto", "off"], default="auto",
+                    help="'auto': when you give both LP and LP-off (IR-cut) stacks, combine each kind on its own and "
+                         "add the LP's glowing gas to the LP-off natural colors. 'off' averages all files as one")
+    ap.add_argument("--lp-strength", type=float, default=1.0,
+                    help="with LP and LP-off stacks: how strongly the LP's glowing gas is added. 1 = the nebula "
+                         "stands out from the stars as much as in the LP stack, 0.5 = half that, 0 = LP-off only")
     ap.add_argument("--keep-work", action="store_true", help="keep intermediate files and logs (always kept on error)")
     args = ap.parse_args()
 
@@ -647,13 +917,25 @@ def main():
             raise FlowError(f"File not found: {p}")
     if core_src in srcs:
         raise FlowError("The core stack is also one of the main stacks. Pick the short-exposure file only once, as the core stack.")
+    if args.lp_strength < 0:
+        raise FlowError("--lp-strength can't be negative (1 is the default, 0.5 is half as strong).")
+
+    # Sort the files by filter: LP (dual-band) stacks and broadband (LP off / IR-cut) stacks.
+    infos = [stack_info(p) for p in srcs]
+    lp_infos = [i for i in infos if is_lp(i)]
+    bb_infos = [i for i in infos if not is_lp(i)]
+    mixed = bool(lp_infos) and bool(bb_infos) and args.blend != "off"
+    if mixed:
+        # the LP-off stacks are the reference: their framing, pointing and colors are kept
+        infos = bb_infos + lp_infos
+        srcs = [i["path"] for i in infos]
     src = srcs[0]
     hdr, _ = read_fits_header(src)        # orientation, filter and pointing come from the first main stack
 
-    filt = str(hdr.get("FILTER", "")).upper()
+    filt = (infos[0]["filter"] or str(hdr.get("FILTER", ""))).upper()
     preset_name = args.preset
     if preset_name == "auto":
-        preset_name = "nebula" if "LP" in filt else "galaxy"
+        preset_name = "nebula" if (mixed or "LP" in filt) else "galaxy"
     P = dict(PRESETS[preset_name])
     if args.saturation is not None:
         P["saturation"] = args.saturation
@@ -678,13 +960,14 @@ def main():
     sensor = args.sensor or ("ZWO Seestar S30" if "S30" in inst else DEFAULT_SENSOR)
     focal = float(hdr.get("FOCALLEN") or DEFAULT_FOCAL_MM)
     pixel = float(hdr.get("XPIXSZ") or DEFAULT_PIXEL_UM)
-    coords = coords_from_header(hdr)
 
     stem = os.path.splitext(os.path.basename(src))[0]
-    infos = [stack_info(p) for p in srcs]
     name = args.name or str(hdr.get("OBJECT", "")).strip() or infos[0]["target"] or stem
     name = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "image"
-    default_out = f"{stem}_siril_flow" if len(srcs) == 1 else f"{stem}_{len(srcs)}nights_siril_flow"
+    if mixed:
+        default_out = f"{stem}_lp_color_blend_siril_flow"
+    else:
+        default_out = f"{stem}_siril_flow" if len(srcs) == 1 else f"{stem}_{len(srcs)}nights_siril_flow"
     outdir = os.path.abspath(args.outdir or os.path.join(os.path.dirname(src), default_out))
     wd = os.path.join(outdir, "work")
     logdir = os.path.join(wd, "logs")
@@ -706,85 +989,140 @@ def main():
         report.append(line)
         say("  " + line)
 
-    say(f"Seestar Flow: {name}  |  preset: {P['label']}  |  sensor: {sensor}")
-    note(f"Input: {os.path.basename(src)} ({hdr.get('NAXIS1')}x{hdr.get('NAXIS2')}, FILTER={filt or 'none'})")
+    label = "LP + LP-off color blend, " + P["label"].split(",")[0] + " stretch" if mixed else P["label"]
+    say(f"Seestar Flow: {name}  |  preset: {label}  |  sensor: {sensor}")
+    if mixed:
+        def total(group):
+            t = [i["total"] for i in group]
+            return f", {fmt_minutes(sum(t))} total" if all(t) else ""
+        note(f"Input: {len(bb_infos)} LP-off (broadband) stack(s){total(bb_infos)} and "
+             f"{len(lp_infos)} LP stack(s){total(lp_infos)}. The LP-off stacks give the natural colors and stars, "
+             f"the LP stacks add the glowing gas.")
+        for i in infos:
+            note("  " + describe(i))
+    else:
+        note(f"Input: {os.path.basename(src)} ({hdr.get('NAXIS1')}x{hdr.get('NAXIS2')}, FILTER={filt or 'none'})")
+        if lp_infos and bb_infos:
+            note("WARNING: these files mix LP and LP-off stacks and --blend off averages them as one. "
+                 "Colors will be off; leave --blend at auto for the LP color blend.")
 
-    # 0. Optional: combine several nights, blend a short-exposure core -----------------------------------
-    prepared = None
+    core_info = stack_info(core_src) if core_src else None
+
+    # 0. Several files: line them all up on one night's stars and crop to the shared area ---------------
+    aligned = {}
     if len(srcs) > 1:
-        say(f"0/7 Combining {len(srcs)} nights into one stack")
-        prepared = combine_nights(S, wd, infos, args.equal_weights, note)
-    if core_src:
-        say("0/7 Blending the short-exposure stack into the bright core")
-        if not prepared:
-            shutil.copyfile(src, os.path.join(wd, "00_main.fit"))
-            prepared = "00_main"
-        prepared = blend_core(S, wd, prepared, infos[0], stack_info(core_src), note)
-        if prepared == "00_hdr" and (args.hp is None or hp_auto):
-            P["ghs_HP"] = min(P["ghs_HP"], CORE_GHS_HP)
-            note(f"Highlight protection lowered to HP={P['ghs_HP']} so the recovered core keeps its detail")
+        # reference night: the longest LP-off night when blending, else the longest night
+        pool = bb_infos if mixed else infos
+        ref = max(pool, key=lambda i: i["total"] or 0)
+        infos = [ref] + [i for i in infos if i is not ref]
+        say(f"0/7 Lining up {len(srcs)} nights on their stars")
+        names, kept = align_nights(S, wd, infos, note)
+        aligned = {i["path"]: n for i, n in zip(kept, names)}
+        infos = kept
+        lp_infos = [i for i in infos if is_lp(i)]
+        bb_infos = [i for i in infos if not is_lp(i)]
+        if mixed and not (lp_infos and bb_infos):
+            mixed = False
+            note("WARNING: every stack of one filter was left out above, so there is nothing to blend. "
+                 "Processing the rest on its own.")
 
-    # 1. Copy, convert to 32-bit, trim stacking edges ---------------------------------------------
-    say("1/7 Preparing and trimming stacking edges")
-    shutil.copyfile(os.path.join(wd, prepared + ".fit") if prepared else src, os.path.join(wd, "input.fit"))
-    w, h, left, right, top, bottom = detect_edges(os.path.join(wd, "input.fit"))
-    # Siril's crop y is measured from the top of the displayed image; FITS rows are stored bottom-up,
-    # so the first stored rows ("bottom") are the bottom of the picture.
-    cw, ch = w - left - right, h - top - bottom
-    S.run("prepare", [
-        'pm "$input$" -nosum',                 # pixel math result is 32-bit float
-        f"crop {left} {top} {cw} {ch}",
-        "save 01_crop",
-    ])
-    note(f"Edge trim: left {left}, right {right}, top {top}, bottom {bottom} px -> {cw}x{ch}")
-    roworder = str(hdr.get("ROWORDER", "")).strip().upper()
-    is_seestar = "SEESTAR" in inst.upper()
-    do_flip = args.flip == "on" or (args.flip == "auto" and roworder != "BOTTOM-UP")
-    if do_flip:
-        S.run("flip", ["load 01_crop", "mirrorx", "save 01_crop"])
-        note(f"Orientation: flipped top to bottom so north is up (ROWORDER={roworder or 'not set'}; use --flip off to skip)")
-    else:
-        note(f"Orientation: unchanged (ROWORDER={roworder or 'not set'})")
+    def prepare_group(prefix, ginfos, tag, spcc_filter, trim=None):
+        """Steps 0 to 3 for one group of stacks with the same filter.
+        Returns (color FITS name, color ok, w, h, trim used)."""
+        ghdr, _ = read_fits_header(ginfos[0]["path"])
+        gsrc = ginfos[0]["path"]
+        prepared = None
+        if aligned:
+            if len(ginfos) > 1:
+                say(f"0/7 Combining {len(ginfos)} nights into one stack{tag}")
+            prepared = stack_group(S, wd, [aligned[i["path"]] for i in ginfos], ginfos, args.equal_weights,
+                                   note, prefix, tag)
+        if core_info and (not mixed or is_lp(core_info) == is_lp(ginfos[0])):
+            say(f"0/7 Blending the short-exposure stack into the bright core{tag}")
+            if not prepared:
+                shutil.copyfile(gsrc, os.path.join(wd, f"{prefix}00_main.fit"))
+                prepared = f"{prefix}00_main"
+            prepared = blend_core(S, wd, prepared, ginfos[0], core_info, note)
+            if prepared == "00_hdr" and (args.hp is None or hp_auto):
+                P["ghs_HP"] = min(P["ghs_HP"], CORE_GHS_HP)
+                note(f"Highlight protection lowered to HP={P['ghs_HP']} so the recovered core keeps its detail")
 
-    # 2. Background extraction ----------------------------------------------------------------------
-    say("2/7 Removing the light-pollution gradient")
-    bge_name = None
-    if gx:
-        bge_name = run_graxpert(gx, os.path.join(wd, "01_crop.fit"), os.path.join(wd, "02_bge_gx"),
-                                ["-cmd", "background-extraction", "-correction", "Subtraction",
-                                 "-smoothing", fmt(P["graxpert_smoothing"])], logdir, "background")
-        if bge_name:
-            S.run("bge_graxpert_load", [f"load {bge_name}", "save 02_bge"])
-            note(f"Background: GraXpert AI, smoothing {P['graxpert_smoothing']}")
-        else:
-            note("Background: GraXpert failed, falling back to Siril (see logs/graxpert_background.log)")
-    if not bge_name:
-        S.run("bge_siril", [
-            "load 01_crop",
-            f"subsky {P['subsky_degree']} -samples={P['subsky_samples']} -tolerance={fmt(P['subsky_tolerance'])}",
-            "save 02_bge",
+        # 1. Copy, convert to 32-bit, trim stacking edges -------------------------------------------
+        say(f"1/7 Preparing and trimming stacking edges{tag}")
+        inp = f"{prefix}input"
+        shutil.copyfile(os.path.join(wd, prepared + ".fit") if prepared else gsrc, os.path.join(wd, inp + ".fit"))
+        w, h, left, right, top, bottom = trim or detect_edges(os.path.join(wd, inp + ".fit"))
+        trim = (w, h, left, right, top, bottom)
+        # Siril's crop y is measured from the top of the displayed image; FITS rows are stored bottom-up,
+        # so the first stored rows ("bottom") are the bottom of the picture.
+        cw, ch = w - left - right, h - top - bottom
+        S.run(f"{prefix}prepare", [
+            f'pm "${inp}$" -nosum',                # pixel math result is 32-bit float
+            f"crop {left} {top} {cw} {ch}",
+            f"save {prefix}01_crop",
         ])
-        note(f"Background: Siril subsky, polynomial degree {P['subsky_degree']}")
+        note(f"Edge trim{tag}: left {left}, right {right}, top {top}, bottom {bottom} px -> {cw}x{ch}")
+        roworder = str(ghdr.get("ROWORDER", "")).strip().upper()
+        do_flip = args.flip == "on" or (args.flip == "auto" and roworder != "BOTTOM-UP")
+        if do_flip:
+            S.run(f"{prefix}flip", [f"load {prefix}01_crop", "mirrorx", f"save {prefix}01_crop"])
+            note(f"Orientation{tag}: flipped top to bottom so north is up (ROWORDER={roworder or 'not set'}; use --flip off to skip)")
+        else:
+            note(f"Orientation{tag}: unchanged (ROWORDER={roworder or 'not set'})")
 
-    # 3. Plate solve + SPCC -------------------------------------------------------------------------
-    say("3/7 Plate solving and photometric color calibration (SPCC)")
-    ps = "platesolve"
-    if coords:
-        ps += f" {coords}"
-    ps += f" -focal={fmt(focal)} -pixelsize={fmt(pixel)} -force"
-    spcc = (f'spcc "-oscsensor={sensor}" "-oscfilter={P["spcc_filter"]}" "-whiteref={WHITE_REFERENCE}"')
-    ok, log = S.run("color", ["load 02_bge", ps, spcc, "save 03_color"], allow_fail=True)
-    # Siril can exit with an error code after SPCC succeeded (on macOS its helper Python gets blocked),
-    # so trust the log line and the saved file rather than the exit code.
-    if not ok and "Color Calibration succeeded" in log and os.path.isfile(os.path.join(wd, "03_color.fit")):
-        ok = True
-    color_ok = ok
-    if ok:
-        note(f"Color: SPCC with sensor '{sensor}', filter '{P['spcc_filter']}', white ref '{WHITE_REFERENCE}'")
+        # 2. Background extraction --------------------------------------------------------------------
+        say(f"2/7 Removing the light-pollution gradient{tag}")
+        bge_name = None
+        if gx:
+            bge_name = run_graxpert(gx, os.path.join(wd, f"{prefix}01_crop.fit"), os.path.join(wd, f"{prefix}02_bge_gx"),
+                                    ["-cmd", "background-extraction", "-correction", "Subtraction",
+                                     "-smoothing", fmt(P["graxpert_smoothing"])], logdir, f"{prefix}background")
+            if bge_name:
+                S.run(f"{prefix}bge_graxpert_load", [f"load {bge_name}", f"save {prefix}02_bge"])
+                note(f"Background{tag}: GraXpert AI, smoothing {P['graxpert_smoothing']}")
+            else:
+                note(f"Background{tag}: GraXpert failed, falling back to Siril (see logs/graxpert_{prefix}background.log)")
+        if not bge_name:
+            S.run(f"{prefix}bge_siril", [
+                f"load {prefix}01_crop",
+                f"subsky {P['subsky_degree']} -samples={P['subsky_samples']} -tolerance={fmt(P['subsky_tolerance'])}",
+                f"save {prefix}02_bge",
+            ])
+            note(f"Background{tag}: Siril subsky, polynomial degree {P['subsky_degree']}")
+
+        # 3. Plate solve + SPCC -----------------------------------------------------------------------
+        if not spcc_filter:
+            return f"{prefix}02_bge", True, cw, ch, trim
+        say(f"3/7 Plate solving and photometric color calibration (SPCC){tag}")
+        coords = coords_from_header(ghdr)
+        ps = "platesolve"
+        if coords:
+            ps += f" {coords}"
+        ps += f" -focal={fmt(focal)} -pixelsize={fmt(pixel)} -force"
+        spcc = (f'spcc "-oscsensor={sensor}" "-oscfilter={spcc_filter}" "-whiteref={WHITE_REFERENCE}"')
+        out = f"{prefix}03_color"
+        ok, log = S.run(f"{prefix}color", [f"load {prefix}02_bge", ps, spcc, f"save {out}"], allow_fail=True)
+        # Siril can exit with an error code after SPCC succeeded (on macOS its helper Python gets blocked),
+        # so trust the log line and the saved file rather than the exit code.
+        if not ok and "Color Calibration succeeded" in log and os.path.isfile(os.path.join(wd, out + ".fit")):
+            ok = True
+        if ok:
+            note(f"Color{tag}: SPCC with sensor '{sensor}', filter '{spcc_filter}', white ref '{WHITE_REFERENCE}'")
+        else:
+            why = "plate solve failed" if "Plate solving failed" in log or "Cannot plate solve" in log else "SPCC failed"
+            note(f"Color{tag}: {why}. Falling back to background-neutral color only (star colors NOT calibrated).")
+            S.run(f"{prefix}color_fallback", [f"load {prefix}02_bge", f"save {out}"])
+        return out, ok, cw, ch, trim
+
+    if mixed:
+        bb_color, color_ok, cw, ch, trim = prepare_group("bb_", bb_infos, " (LP-off)", PRESETS["galaxy"]["spcc_filter"])
+        # The LP stack needs no SPCC of its own: its colors are matched to the LP-off stars in the blend.
+        # Same trim as the LP-off image, so the two stay lined up pixel for pixel.
+        lp_color = prepare_group("lp_", lp_infos, " (LP)", None, trim)[0]
+        say("3/7 Blending the LP light into the LP-off colors")
+        cw, ch = blend_lp_color(S, wd, bb_color, lp_color, args.lp_strength, note)
     else:
-        why = "plate solve failed" if "Plate solving failed" in log or "Cannot plate solve" in log else "SPCC failed"
-        note(f"Color: {why}. Falling back to background-neutral color only (star colors NOT calibrated).")
-        S.run("color_fallback", ["load 02_bge", "save 03_color"])
+        _c, color_ok, cw, ch, _t = prepare_group("", infos, "", P["spcc_filter"])
 
     # 4. Linear clean-up: green, deconvolution, noise --------------------------------------------------
     say("4/7 Linear clean-up")
@@ -1001,7 +1339,7 @@ def main():
     rep = os.path.join(outdir, f"{name}_report.md")
     with open(rep, "w") as f:
         f.write(f"# Seestar Flow report: {name}\n\n")
-        f.write(f"Run {datetime.datetime.now():%Y-%m-%d %H:%M}. Preset: {P['label']}. Sensor: {sensor}.\n\n")
+        f.write(f"Run {datetime.datetime.now():%Y-%m-%d %H:%M}. Preset: {label}. Sensor: {sensor}.\n\n")
         f.write("\n".join(f"- {r}" for r in report) + "\n\n")
         if not color_ok:
             f.write("**Color was not photometrically calibrated** (see work/logs/*color*.log). "
