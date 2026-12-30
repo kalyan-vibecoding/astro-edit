@@ -16,7 +16,7 @@ python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO 
 
 ## What's new (Dec 30)
 
-- **LP and LP-off nights in one picture.** Pick your LP (dual-band) stacks and your LP-off (IR-cut) stacks together. The flow combines each kind on its own, then adds the LP's glowing gas (H-alpha red, OIII teal) to the natural colors of the LP-off image. Stars, dust and reflection nebulae keep their LP-off colors. See "LP and LP-off together" below.
+- **LP and LP-off nights in one picture.** Pick your LP (dual-band) stacks and your LP-off (IR-cut) stacks together. The launcher then asks how to use them. **Gentle blend** combines each kind on its own and adds some of the LP's glowing gas (H-alpha red, OIII teal) to the natural colors of the LP-off image. Bright cores (like M42's) and the area around bright stars stay pure LP-off, so they keep their detail and get no colored halos. **Average** combines every stack into one, like older versions. See "LP and LP-off together" below.
 - **Mix any nights.** One pick takes every stack of a target: any sub exposure (10 s, 20 s, 30 s or more), EQ and Alt-Az nights, LP on and off. Nights that are turned against each other (Alt-Az next to EQ) no longer stop the run with "The output sequence is too small". All nights are lined up on one night's stars and cropped to the area they all cover.
 - **Clearer core question.** The second question in the launcher is only for repairing a burned-out bright core, such as M42's. It is not for adding nights or exposures, which all go in the first pick.
 
@@ -104,8 +104,8 @@ Useful options:
 
 - `--core FILE` blends a short-exposure stack into the clipped bright core.
 - `--equal-weights` gives every night the same weight instead of weighting by total exposure time.
-- `--lp-strength 0.6` adds less of the LP's glowing gas in an LP plus LP-off run (1 is the default, 0 gives the LP-off colors only).
-- `--blend off` averages LP and LP-off stacks as one, like older versions (not recommended, the colors come out wrong).
+- `--lp-strength 0.3` adds less of the LP's glowing gas in an LP plus LP-off run, and `--lp-strength 0.8` adds more (0.5 is the default, 0 gives the LP-off colors only).
+- `--blend off` averages LP and LP-off stacks as one, like older versions. The launcher's Average button does the same.
 - `--denoise strong` cleans noise harder, for short, moonlit or Alt-Az stacks. `--denoise off` skips noise reduction.
 - `--hp 0.6` sets the stretch's highlight protection. Lower keeps bright cores and stars from turning white. `--hp auto` sets it from the image (experimental: it can make the nebula look flat).
 
@@ -153,9 +153,10 @@ The Seestar LP filter passes mainly two narrow colors of glowing gas: H-alpha (r
 3. The LP image gets the same trim and gradient removal. It needs no SPCC of its own, because its brightness in each color channel is matched to the LP-off image on the stars. Stars give out a smooth spread of light (continuum), which both filters see in the same proportions.
 4. With the LP image on the LP-off scale, whatever LP shows beyond the LP-off continuum is the light of the glowing gas, in the color the camera really records it: red for H-alpha, teal for OIII. That gas layer is added to the LP-off image. Pixel noise below one sigma of the gas layer is left out, so the sky stays clean and neutral.
 5. Star cores get no gas layer (the gas around them is filled in from the surroundings), so stars keep their LP-off colors and get no colored rings.
-6. Then the usual noise reduction, StarNet, stretch and exports run on the blended image.
+6. Bright areas get no gas layer either. It fades out where the LP-off image passes 5 % of its clipping level and is gone above 25 %, so a bright core such as M42's keeps the LP-off detail and color instead of turning white. Around big saturated stars there is a wide zone with no gas layer, which grows with the star's size, so the two filters' different halos never show as a colored glow or rays.
+7. Then the usual noise reduction, StarNet, stretch and exports run on the blended image.
 
-At the default `--lp-strength 1`, the nebula stands out from the stars as much as it does in the LP stack. Lower it, for example `--lp-strength 0.6`, for a more natural balance. The report lists the star-matched scale for each color channel and how many star pixels kept pure LP-off color.
+The default `--lp-strength 0.5` adds half of the LP's contrast. At 1, the faint nebula stands out from the stars as much as it does in the LP stack, which is usually too strong. The report lists the star-matched scale for each color channel and how much of the image got the full gas layer.
 
 For the largest shared frame, shoot the LP and LP-off nights in the same mode (EQ) with the same framing.
 

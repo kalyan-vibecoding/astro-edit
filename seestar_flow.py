@@ -36,6 +36,7 @@ Every value you might want to change is in PRESETS below.
 import argparse
 import datetime
 import glob
+import math
 import os
 import re
 import shutil
@@ -731,6 +732,13 @@ LP_STARMASK_SIGMA = 4           # star protection mask starts at this many sigma
 LP_EXCESS_SMOOTH = 1.0          # light blur (pixels) on the emission-line layer before the noise threshold
 LP_EXCESS_THRESHOLD = 1.0       # emission-line layer: this many of its own noise sigmas are treated as noise
 LP_FILL_SIGMA = 6               # under star cores, the line layer is filled in from its surroundings (pixels)
+LP_DEFAULT_STRENGTH = 0.5       # how much of the line layer is added (1 = as much contrast as the LP stack itself)
+LP_BRIGHT_START = 0.05          # the line layer fades out where the LP-off image is brighter than this fraction of
+LP_BRIGHT_END = 0.25            # ...its clipping level and is gone above this one, so bright cores (M42) keep LP-off light
+LP_SAT_LEVEL = 0.8              # LP-off pixels above this fraction of clipping count as saturated star or core pixels
+LP_SAT_ZONE_SIGMA = 150         # around big saturated stars no line layer is added, out to a radius that grows with
+LP_SAT_ZONE_MIN_PX = 40         # ...the star's size; stars with fewer saturated pixels than this get no zone, so the
+                                # LP's halos and rays around bright stars (amplified by the scale) never show
 
 
 def _plane_sample(wd, name, stride):
@@ -752,7 +760,8 @@ def blend_lp_color(S, wd, bb_name, lp_name, strength, note):
     with the stars (stars are continuum light, which both filters see the same way). What is left over in LP
     after the broadband continuum is taken away is the emission-line light (H-alpha in red, OIII and H-beta in
     green and blue), seen through the same camera. strength 1 adds it so the nebula stands out from the stars
-    as much as it does in the LP stack. Stars get no line layer, so they keep their broadband color.
+    as much as it does in the LP stack (default 0.5). Stars get no line layer, so they keep their broadband color, and
+    bright areas (cores) and the zones around saturated stars get none either.
     Writes 03_color.fit in wd and returns its (width, height)."""
     hb, _ = read_fits_header(os.path.join(wd, bb_name + ".fit"))
     hl, _ = read_fits_header(os.path.join(wd, lp_name + ".fit"))
@@ -839,17 +848,39 @@ def blend_lp_color(S, wd, bb_name, lp_name, strength, note):
         info.append((c, s_c, t, off, top))
         lines += [f'pm "max(0,$lp_x{c}$-{t:.6g})" -nosum', f"save lp_t{c}"]
     S.run("lp_threshold", lines)
-    D = max(1.0, max(mx["bb" + c] + strength * max(0.0, top - off) for c, _s, _t, off, top in info))
+
+    # Where the line layer is allowed: not in bright areas (cores like M42's stay pure LP-off, so they keep their
+    # detail and color), and not around saturated stars, where the two filters' halos differ (no blue glows or rays).
+    sat = max(mx["bbR"], mx["bbG"], mx["bbB"])
+    sky = sum(med["bb" + c] for c in "RGB") / 3
+    a_lvl = sky + LP_BRIGHT_START * (sat - sky)
+    b_lvl = sky + LP_BRIGHT_END * (sat - sky)
+    zone_gain = 0.5 * 2 * math.pi * LP_SAT_ZONE_SIGMA ** 2 / LP_SAT_ZONE_MIN_PX
+    S.run("lp_protect", [
+        'pm "($bbR$+$bbG$+$bbB$)/3" -nosum', "gauss 3", "save lp_lum",
+        f'pm "1-min(1,max(0,($lp_lum$-{a_lvl:.6g})/{b_lvl - a_lvl:.6g}))" -nosum', "save lp_wb",
+        f'pm "iif(max(max($bbR$,$bbG$),$bbB$)>{LP_SAT_LEVEL * sat:.6g},1,0)" -nosum',
+        f"gauss {fmt(LP_SAT_ZONE_SIGMA)}", "save lp_sb",
+        # a saturated blob of LP_SAT_ZONE_MIN_PX pixels reaches 0.5 at its center: the zone starts there and is
+        # full where the blur reaches 2.5 (a blob 5x that size, out to about one blur radius), fading smoothly
+        f'pm "$lp_wb$*(1-min(1,max(0,($lp_sb$*{zone_gain:.6g}-0.5)/2)))" -nosum', "save lp_w",
+    ])
+    wv = _plane_sample(wd, "lp_w", stride)
+    n_full = sum(1 for v in wv if v > 0.95) / max(1, len(wv))
+    n_none = sum(1 for v in wv if v < 0.05) / max(1, len(wv))
     lines = []
     for c, _s, _t, off, _top in info:
-        lines += [f'pm "min(1,max(0,($bb{c}$ + {strength:.4g}*($lp_t{c}$-{off:.6g}))/{D:.6g}))" -nosum',
+        lines += [f'pm "min(1,max(0,$bb{c}$ + {strength:.4g}*$lp_w$*($lp_t{c}$-{off:.6g})))" -nosum',
                   f"save lp_o{c}"]
     lines += ["rgbcomp lp_oR lp_oG lp_oB -out=03_color -nosum",
               "load 03_color", "icc_assign working", "save 03_color"]   # pixel math output has no color profile
     S.run("lp_blend", lines)
-    note(f"LP emission-line layer (H-alpha red, OIII teal) added to the LP-off colors at strength {strength:g}; "
-         f"noise below {LP_EXCESS_THRESHOLD:g} sigma ignored; about {nmask} star pixels keep pure LP-off color"
-         + (f"; whole image scaled by 1/{D:.3f} to stay in range" if D > 1 else ""))
+    note(f"LP emission-line layer (H-alpha red, OIII teal) added to the LP-off colors at strength {strength:g} "
+         f"(--lp-strength); noise below {LP_EXCESS_THRESHOLD:g} sigma ignored; about {nmask} star pixels keep pure "
+         f"LP-off color")
+    note(f"Bright areas and saturated stars are protected: full LP layer on {100 * n_full:.0f} % of the image, "
+         f"none on {100 * n_none:.0f} % (bright cores and the zones around bright stars keep pure LP-off light), "
+         f"fading in between")
     return cw, chh
 
 
@@ -902,9 +933,10 @@ def main():
     ap.add_argument("--blend", choices=["auto", "off"], default="auto",
                     help="'auto': when you give both LP and LP-off (IR-cut) stacks, combine each kind on its own and "
                          "add the LP's glowing gas to the LP-off natural colors. 'off' averages all files as one")
-    ap.add_argument("--lp-strength", type=float, default=1.0,
-                    help="with LP and LP-off stacks: how strongly the LP's glowing gas is added. 1 = the nebula "
-                         "stands out from the stars as much as in the LP stack, 0.5 = half that, 0 = LP-off only")
+    ap.add_argument("--lp-strength", type=float, default=LP_DEFAULT_STRENGTH,
+                    help=f"with LP and LP-off stacks: how strongly the LP's glowing gas is added (default "
+                         f"{LP_DEFAULT_STRENGTH:g}). 1 = the faint nebula stands out from the stars as much as in the "
+                         "LP stack, 0 = LP-off only. Bright cores and bright stars always keep LP-off light")
     ap.add_argument("--keep-work", action="store_true", help="keep intermediate files and logs (always kept on error)")
     args = ap.parse_args()
 
@@ -918,7 +950,7 @@ def main():
     if core_src in srcs:
         raise FlowError("The core stack is also one of the main stacks. Pick the short-exposure file only once, as the core stack.")
     if args.lp_strength < 0:
-        raise FlowError("--lp-strength can't be negative (1 is the default, 0.5 is half as strong).")
+        raise FlowError(f"--lp-strength can't be negative ({LP_DEFAULT_STRENGTH:g} is the default, 0 is LP-off only).")
 
     # Sort the files by filter: LP (dual-band) stacks and broadband (LP off / IR-cut) stacks.
     infos = [stack_info(p) for p in srcs]
@@ -935,7 +967,7 @@ def main():
     filt = (infos[0]["filter"] or str(hdr.get("FILTER", ""))).upper()
     preset_name = args.preset
     if preset_name == "auto":
-        preset_name = "nebula" if (mixed or "LP" in filt) else "galaxy"
+        preset_name = "nebula" if (lp_infos or "LP" in filt) else "galaxy"
     P = dict(PRESETS[preset_name])
     if args.saturation is not None:
         P["saturation"] = args.saturation
@@ -1003,8 +1035,8 @@ def main():
     else:
         note(f"Input: {os.path.basename(src)} ({hdr.get('NAXIS1')}x{hdr.get('NAXIS2')}, FILTER={filt or 'none'})")
         if lp_infos and bb_infos:
-            note("WARNING: these files mix LP and LP-off stacks and --blend off averages them as one. "
-                 "Colors will be off; leave --blend at auto for the LP color blend.")
+            note("LP and LP-off stacks averaged as one (--blend off), like older versions. "
+                 "Color is calibrated as LP data, so stars and dust are less natural than with the blend.")
 
     core_info = stack_info(core_src) if core_src else None
 
