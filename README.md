@@ -158,6 +158,24 @@ The Seestar LP filter passes mainly two narrow colors of glowing gas: H-alpha (r
 
 The default `--lp-strength 0.5` adds half of the LP's contrast. At 1, the faint nebula stands out from the stars as much as it does in the LP stack, which is usually too strong. The report lists the star-matched scale for each color channel and how much of the image got the full gas layer.
 
+### Gentle blend or Average?
+
+Pick **Gentle blend** when:
+
+- The target is mostly glowing gas, such as the Horsehead and Flame, the Soul, the Rosette, the California Nebula or the Heart. LP brings out the gas, and LP-off keeps the stars, dust and any reflection nebula in natural color.
+- The target mixes gas and reflection nebula, such as the Horsehead's NGC 2023 or the Running Man next to M42. The blue stays blue instead of turning purple.
+- You have a fair amount of LP-off time, roughly a third of the LP time or more. The LP-off image sets every color, so it needs to be clean.
+
+Pick **Average** when:
+
+- The target is very bright, such as M42's core. Its LP-off frames already show the gas well, and averaging keeps the look of older versions.
+- You have only a few minutes of one kind, so it would add more noise than color.
+- The Gentle blend result looks too strong or unnatural to you. Run both and keep the one you like.
+
+Galaxies, star clusters and reflection nebulae need no LP stacks at all, so this choice doesn't come up for them.
+
+If one kind of night was shot in Alt-Az and the other in EQ, the frames are turned against each other and both choices crop the picture to the shared area. Shooting every night in EQ keeps the full frame.
+
 For the largest shared frame, shoot the LP and LP-off nights in the same mode (EQ) with the same framing.
 
 ## A short-exposure stack for a bright core
