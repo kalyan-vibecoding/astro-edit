@@ -14,9 +14,12 @@ Seestar Flow takes one stacked Seestar FITS, or several nights of the same targe
 python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO Seestar S50"
 ```
 
-## What's new (Dec 30)
+## What's new (Dec 31)
 
-- **LP and LP-off nights in one picture.** Pick your LP (dual-band) stacks and your LP-off (IR-cut) stacks together. The launcher then asks how to use them. **Gentle blend** combines each kind on its own and adds some of the LP's glowing gas (H-alpha red, OIII teal) to the natural colors of the LP-off image. Bright cores (like M42's) and the area around bright stars stay pure LP-off, so they keep their detail and get no colored halos. **Average** combines every stack into one, like older versions. See "LP and LP-off together" below.
+- **LP picture, true star colors.** When you pick LP and LP-off stacks together, the default now keeps the picture from your LP stacks, processed exactly like an LP-only run, and gives only the stars their natural colors from the LP-off stacks. The Dec 30 blend added a boosted copy of the LP light to the LP-off image, which made the red too strong, the image grainy and bright stars harsh. It is still there as `--blend gas` for testing, but it is no longer offered in the launcher.
+
+## Dec 30
+
 - **Mix any nights.** One pick takes every stack of a target: any sub exposure (10 s, 20 s, 30 s or more), EQ and Alt-Az nights, LP on and off. Nights that are turned against each other (Alt-Az next to EQ) no longer stop the run with "The output sequence is too small". All nights are lined up on one night's stars and cropped to the area they all cover.
 - **Clearer core question.** The second question in the launcher is only for repairing a burned-out bright core, such as M42's. It is not for adding nights or exposures, which all go in the first pick.
 
@@ -30,7 +33,7 @@ python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO 
 - **No false filter warning.** Files named like `DSO_Stacked_372_..._10.0s_20261228_...` have no filter in the name. The flow used to read the date as the filter and warn that your nights had different filters. A missing filter now counts as unknown, with no warning.
 - `--hp auto` keeps the Dec 28 experiment (highlight protection set from the image). It is off by default.
 
-What you get, in a folder named `<your file>_siril_flow` next to the FITS (or `<first file>_<N>nights_siril_flow` when you combine several nights, or `<first file>_lp_color_blend_siril_flow` when you mix LP and LP-off stacks):
+What you get, in a folder named `<your file>_siril_flow` next to the FITS (or `<first file>_<N>nights_siril_flow` when you combine several nights, or `<first file>_lp_star_color_siril_flow` when you mix LP and LP-off stacks):
 
 | File | What it is |
 | --- | --- |
@@ -104,8 +107,8 @@ Useful options:
 
 - `--core FILE` blends a short-exposure stack into the clipped bright core.
 - `--equal-weights` gives every night the same weight instead of weighting by total exposure time.
-- `--lp-strength 0.3` adds less of the LP's glowing gas in an LP plus LP-off run, and `--lp-strength 0.8` adds more (0.5 is the default, 0 gives the LP-off colors only).
 - `--blend off` averages LP and LP-off stacks as one, like older versions. The launcher's Average button does the same.
+- `--blend gas` and `--lp-strength 0.3` try the experimental gas blend (see "LP and LP-off together").
 - `--denoise strong` cleans noise harder, for short, moonlit or Alt-Az stacks. `--denoise off` skips noise reduction.
 - `--hp 0.6` sets the stretch's highlight protection. Lower keeps bright cores and stars from turning white. `--hp auto` sets it from the image (experimental: it can make the nebula look flat).
 
@@ -146,37 +149,29 @@ Different sub exposures are fine: each night is weighted by its total time, not 
 
 ## LP and LP-off together
 
-The Seestar LP filter passes mainly two narrow colors of glowing gas: H-alpha (red) and OIII (teal). It shows emission nebulae with much more contrast, but stars, dust and reflection nebulae lose their natural colors. LP-off (IR-cut) stacks have the natural colors but show the gas faintly. Pick both kinds in the first window and the flow uses each for what it does best:
+The Seestar LP filter passes mainly two narrow colors of glowing gas: H-alpha (red) and OIII (teal). It shows emission nebulae with much more contrast and less noise, but it shifts star colors, so bright stars often look teal. LP-off (IR-cut) stacks have natural star colors. Pick both kinds in the first window, and the launcher asks how to use them.
 
-1. All stacks are lined up and cropped together, as above. Then the LP-off nights are combined into one image and the LP nights into another.
-2. The LP-off image gets the normal trim, gradient removal and SPCC color calibration. Its colors are the colors of the final picture.
-3. The LP image gets the same trim and gradient removal. It needs no SPCC of its own, because its brightness in each color channel is matched to the LP-off image on the stars. Stars give out a smooth spread of light (continuum), which both filters see in the same proportions.
-4. With the LP image on the LP-off scale, whatever LP shows beyond the LP-off continuum is the light of the glowing gas, in the color the camera really records it: red for H-alpha, teal for OIII. That gas layer is added to the LP-off image. Pixel noise below one sigma of the gas layer is left out, so the sky stays clean and neutral.
-5. Star cores get no gas layer (the gas around them is filled in from the surroundings), so stars keep their LP-off colors and get no colored rings.
-6. Bright areas get no gas layer either. It fades out where the LP-off image passes 5 % of its clipping level and is gone above 25 %, so a bright core such as M42's keeps the LP-off detail and color instead of turning white. Around big saturated stars there is a wide zone with no gas layer, which grows with the star's size, so the two filters' different halos never show as a colored glow or rays.
-7. Then the usual noise reduction, StarNet, stretch and exports run on the blended image.
+**LP picture, true star colors** (the default):
 
-The default `--lp-strength 0.5` adds half of the LP's contrast. At 1, the faint nebula stands out from the stars as much as it does in the LP stack, which is usually too strong. The report lists the star-matched scale for each color channel and how much of the image got the full gas layer.
+1. All stacks are lined up on the longest LP night and cropped together, as above. Then the LP nights are combined into one image and the LP-off nights into another.
+2. The LP image goes through the same steps as an LP-only run: trim, gradient removal and SPCC with the Seestar LP filter curve. The nebula, its noise, its sharpness and the star shapes come only from here.
+3. The LP-off image gets the same trim, gradient removal and SPCC with the broadband filter curve. It is used for one thing: the color of each star.
+4. For each star, the flow takes the LP image's own star light (the star minus the smooth nebula under it) and puts it back with the same brightness, but with the LP-off star's color balance. Pixels that are not stars are not touched.
+5. Then noise reduction, StarNet, stretch and exports run as usual.
 
-### Gentle blend or Average?
+**Average** combines every stack into one, LP and LP-off alike, like older versions. Color is calibrated as LP data.
 
-Pick **Gentle blend** when:
+### Which one to pick?
 
-- The target is mostly glowing gas, such as the Horsehead and Flame, the Soul, the Rosette, the California Nebula or the Heart. LP brings out the gas, and LP-off keeps the stars, dust and any reflection nebula in natural color.
-- The target mixes gas and reflection nebula, such as the Horsehead's NGC 2023 or the Running Man next to M42. The blue stays blue instead of turning purple.
-- You have a fair amount of LP-off time, roughly a third of the LP time or more. The LP-off image sets every color, so it needs to be clean.
+- **LP picture, true star colors** for emission nebulae shot mostly with LP, such as the Horsehead and Flame, the Soul, the Rosette, the California Nebula or the Heart. The result looks like your LP-only run, with blue-white and orange stars instead of teal ones. Even 20 to 30 minutes of LP-off is enough for star colors.
+- **Average** when the LP-off nights carry most of the picture, for example M42 shot mostly without LP, or when you'd like to compare with older results.
+- Galaxies, star clusters and reflection nebulae need no LP stacks at all, so the question doesn't come up for them.
 
-Pick **Average** when:
+More LP nights make the nebula smoother. More LP-off nights only improve star colors, and a little goes a long way.
 
-- The target is very bright, such as M42's core. Its LP-off frames already show the gas well, and averaging keeps the look of older versions.
-- You have only a few minutes of one kind, so it would add more noise than color.
-- The Gentle blend result looks too strong or unnatural to you. Run both and keep the one you like.
+If one kind of night was shot in Alt-Az and the other in EQ, the frames are turned against each other and the picture is cropped to the shared area. Shooting every night in EQ with the same framing keeps the full frame.
 
-Galaxies, star clusters and reflection nebulae need no LP stacks at all, so this choice doesn't come up for them.
-
-If one kind of night was shot in Alt-Az and the other in EQ, the frames are turned against each other and both choices crop the picture to the shared area. Shooting every night in EQ keeps the full frame.
-
-For the largest shared frame, shoot the LP and LP-off nights in the same mode (EQ) with the same framing.
+`--blend gas` (Terminal only, experimental) instead adds the LP's glowing gas to the LP-off image. It can look harsh, with strong red and grain, because the LP light has to be scaled up several times to match.
 
 ## A short-exposure stack for a bright core
 
@@ -200,7 +195,7 @@ The short stack should be the same target with roughly the same framing. Fifteen
 6. **Stretch and tone.** "Linear" data looks almost black because faint light is packed into the darkest values. The stretch spreads it out. The flow uses GHS (Generalized Hyperbolic Stretch), which lifts faint detail while protecting bright cores and stars (highlight protection `ghs_HP`). It tests several strengths and picks the one that lands the sky at the preset level, then sets a black point and a dark-gray background with the same curve on all three colors, so SPCC's balance stays intact. Last comes a gentle saturation boost that skips the background, so noise does not turn colorful.
 7. **Exports.** The print TIFF gets lifted shadows, because metal prints show dark tones darker than a screen. The social JPG is cropped 4:5 around the center (the Seestar centers your target) and resized to 1080x1350.
 
-Before step 1, only when you ask for them, come the night combine and the core blend described above. With LP and LP-off stacks together, steps 1 and 2 run for each kind, SPCC runs on the LP-off image, and the color blend described above replaces the end of step 3.
+Before step 1, only when you ask for them, come the night combine and the core blend described above. With LP and LP-off stacks together, steps 1 to 3 run for each kind, and the star colors are moved from the LP-off image to the LP image at the end of step 3.
 
 If plate solving fails (no internet, or very few stars), the flow does not stop. It neutralizes the background color instead and says clearly in the report that star colors were not calibrated.
 

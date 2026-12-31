@@ -17,8 +17,8 @@ Steps, in order:
      nights mix) and crop them to the area they all cover, sort them by filter, combine each filter's nights
      (weighted by total exposure time, any sub exposure), then blend a short-exposure stack into the clipped
      core (HDR style, on linear data).
-     With LP and LP-off (IR-cut) stacks together, steps 1 to 3 run for each filter, then the LP's emission-line
-     light (H-alpha, OIII) is added to the LP-off image's natural colors, matched on the stars.
+     With LP and LP-off (IR-cut) stacks together, steps 1 to 3 run for each filter, then the LP image keeps
+     everything but its star colors, which come from the LP-off image (--blend gas: experimental gas blend).
   1. Copy the file, convert to 32-bit, trim the ragged stacking edges.
   2. Background (light pollution gradient) removal: GraXpert AI if installed, else Siril subsky.
   3. Plate solve + SPCC (photometric color calibration against Gaia star spectra).
@@ -884,6 +884,61 @@ def blend_lp_color(S, wd, bb_name, lp_name, strength, note):
     return cw, chh
 
 
+STAR_HP_SIGMA = 8               # star colors: high-pass scale (pixels) that keeps stars and drops nebula
+STAR_SMOOTH = 1.5               # star colors: light blur so each star's color is read from its whole profile
+STAR_MASK_SIGMA = 5             # star colors: stars brighter than this many noise sigmas get LP-off color
+STAR_CHROMA_LIMIT = 3.0         # star colors: a channel can be at most this many times the star's average
+
+
+def transfer_star_colors(S, wd, lp_name, bb_name, note):
+    """Keep the LP image as it is (nebula, noise, sharpness, star shapes) and give its stars the colors they
+    have in the LP-off image. Both inputs are linear, lined up and cropped the same way.
+
+    For each star: the LP image's own star light (its high-pass part: the star minus the smooth nebula under it)
+    is taken out and put back with the same brightness but the LP-off star's color balance. Pixels that are
+    not stars are left exactly as they were. Writes 03_color.fit in wd and returns its (width, height)."""
+    hb, _ = read_fits_header(os.path.join(wd, bb_name + ".fit"))
+    hl, _ = read_fits_header(os.path.join(wd, lp_name + ".fit"))
+    cw, chh = int(hl["NAXIS1"]), int(hl["NAXIS2"])
+    if (int(hb["NAXIS1"]), int(hb["NAXIS2"])) != (cw, chh):
+        raise FlowError("Internal error: the LP and LP-off images are not the same size after lining up.")
+    S.run("sc_split", [f"load {bb_name}", "split bbR bbG bbB", f"load {lp_name}", "split lpR lpG lpB"])
+    lines = []
+    for n in ("bbR", "bbG", "bbB", "lpR", "lpG", "lpB"):
+        # star light only: the image minus a wide blur of itself, never below zero
+        # _r: sharp star light (put back exactly), _h: lightly blurred (to read colors from)
+        lines += [f"load {n}", f"gauss {fmt(STAR_HP_SIGMA)}", f"save {n}_s",
+                  f'pm "max(0,${n}$-${n}_s$)" -nosum', f"save {n}_r", f"gauss {fmt(STAR_SMOOTH)}", f"save {n}_h"]
+    S.run("sc_highpass", lines)
+    stride = 5
+    sig = {}
+    for n in ("bbG", "lpR", "lpG", "lpB"):
+        v = _plane_sample(wd, n + "_h", stride)
+        sig[n] = _mad_sigma(v)[0] or 1e-6
+    eps = 3 * sig["bbG"]
+    lines = [
+        # where the stars are, from the LP-off image, with a soft edge
+        f'pm "iif($bbG_h$>{STAR_MASK_SIGMA * sig["bbG"]:.6g},1,0)" -nosum', "gauss 2", "save sc_m0",
+        'pm "min(1,3*$sc_m0$)" -nosum', "save sc_mask",
+        'pm "($bbR_h$+$bbG_h$+$bbB_h$)/3" -nosum', "save sc_bbL",
+        'pm "($lpR_r$+$lpG_r$+$lpB_r$)/3" -nosum', "save sc_lpL",
+    ]
+    for c in "RGB":
+        lim = STAR_CHROMA_LIMIT
+        lines += [
+            # LP-off star color balance for this channel, kept within sane limits
+            f'pm "min({lim},max({1 / lim:.4f},($bb{c}_h$+{eps:.6g})/($sc_bbL$+{eps:.6g})))" -nosum', f"save sc_c{c}",
+            f'pm "min(1,max(0,$lp{c}$ + $sc_mask$*($sc_lpL$*$sc_c{c}$ - $lp{c}_r$)))" -nosum', f"save sc_o{c}",
+        ]
+    lines += ["rgbcomp sc_oR sc_oG sc_oB -out=03_color -nosum",
+              "load 03_color", "icc_assign working", "save 03_color"]    # pixel math output has no color profile
+    S.run("sc_blend", lines)
+    nmask = sum(1 for v in _plane_sample(wd, "sc_mask", stride) if v > 0.5) * stride
+    note(f"Star colors: about {nmask} star pixels take their color from the LP-off image (SPCC broadband). "
+         "Their brightness and shape, and everything that isn't a star, stay exactly as in the LP image.")
+    return cw, chh
+
+
 # ---------------------------------------------------------------------------------------------
 # Main flow
 # ---------------------------------------------------------------------------------------------
@@ -930,11 +985,12 @@ def main():
                          "turning white), or 'auto' to set it from the image (experimental)")
     ap.add_argument("--flip", choices=["auto", "on", "off"], default="auto",
                     help="flip top to bottom so north is up; 'auto' flips unless the FITS says ROWORDER=BOTTOM-UP. Use 'off' for files stacked in Siril")
-    ap.add_argument("--blend", choices=["auto", "off"], default="auto",
-                    help="'auto': when you give both LP and LP-off (IR-cut) stacks, combine each kind on its own and "
-                         "add the LP's glowing gas to the LP-off natural colors. 'off' averages all files as one")
+    ap.add_argument("--blend", choices=["auto", "stars", "gas", "off"], default="auto",
+                    help="with both LP and LP-off (IR-cut) stacks: 'auto' or 'stars' keeps the LP image as it is and "
+                         "gives its stars their LP-off colors. 'gas' adds the LP's glowing gas to the LP-off image "
+                         "(experimental, can look harsh). 'off' averages all files as one")
     ap.add_argument("--lp-strength", type=float, default=LP_DEFAULT_STRENGTH,
-                    help=f"with LP and LP-off stacks: how strongly the LP's glowing gas is added (default "
+                    help=f"with --blend gas: how strongly the LP's glowing gas is added (default "
                          f"{LP_DEFAULT_STRENGTH:g}). 1 = the faint nebula stands out from the stars as much as in the "
                          "LP stack, 0 = LP-off only. Bright cores and bright stars always keep LP-off light")
     ap.add_argument("--keep-work", action="store_true", help="keep intermediate files and logs (always kept on error)")
@@ -957,9 +1013,10 @@ def main():
     lp_infos = [i for i in infos if is_lp(i)]
     bb_infos = [i for i in infos if not is_lp(i)]
     mixed = bool(lp_infos) and bool(bb_infos) and args.blend != "off"
+    gas = mixed and args.blend == "gas"
     if mixed:
-        # the LP-off stacks are the reference: their framing, pointing and colors are kept
-        infos = bb_infos + lp_infos
+        # gas blend: the LP-off stacks are the base image; star colors (default): the LP stacks are
+        infos = (bb_infos + lp_infos) if gas else (lp_infos + bb_infos)
         srcs = [i["path"] for i in infos]
     src = srcs[0]
     hdr, _ = read_fits_header(src)        # orientation, filter and pointing come from the first main stack
@@ -997,7 +1054,7 @@ def main():
     name = args.name or str(hdr.get("OBJECT", "")).strip() or infos[0]["target"] or stem
     name = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "image"
     if mixed:
-        default_out = f"{stem}_lp_color_blend_siril_flow"
+        default_out = f"{stem}_lp_color_blend_siril_flow" if gas else f"{stem}_lp_star_color_siril_flow"
     else:
         default_out = f"{stem}_siril_flow" if len(srcs) == 1 else f"{stem}_{len(srcs)}nights_siril_flow"
     outdir = os.path.abspath(args.outdir or os.path.join(os.path.dirname(src), default_out))
@@ -1021,15 +1078,21 @@ def main():
         report.append(line)
         say("  " + line)
 
-    label = "LP + LP-off color blend, " + P["label"].split(",")[0] + " stretch" if mixed else P["label"]
+    if gas:
+        label = "LP + LP-off gas blend, " + P["label"].split(",")[0] + " stretch"
+    elif mixed:
+        label = P["label"] + ", star colors from LP-off"
+    else:
+        label = P["label"]
     say(f"Seestar Flow: {name}  |  preset: {label}  |  sensor: {sensor}")
     if mixed:
         def total(group):
             t = [i["total"] for i in group]
             return f", {fmt_minutes(sum(t))} total" if all(t) else ""
-        note(f"Input: {len(bb_infos)} LP-off (broadband) stack(s){total(bb_infos)} and "
-             f"{len(lp_infos)} LP stack(s){total(lp_infos)}. The LP-off stacks give the natural colors and stars, "
-             f"the LP stacks add the glowing gas.")
+        note(f"Input: {len(lp_infos)} LP stack(s){total(lp_infos)} and {len(bb_infos)} LP-off (broadband) "
+             f"stack(s){total(bb_infos)}. "
+             + ("The LP-off stacks give the natural colors and stars, the LP stacks add the glowing gas." if gas else
+                "The LP stacks make the picture, the LP-off stacks give the stars their natural colors."))
         for i in infos:
             note("  " + describe(i))
     else:
@@ -1043,8 +1106,8 @@ def main():
     # 0. Several files: line them all up on one night's stars and crop to the shared area ---------------
     aligned = {}
     if len(srcs) > 1:
-        # reference night: the longest LP-off night when blending, else the longest night
-        pool = bb_infos if mixed else infos
+        # reference night: the longest night of the base image's filter, so that one keeps its own pixels
+        pool = (bb_infos if gas else lp_infos) if mixed else infos
         ref = max(pool, key=lambda i: i["total"] or 0)
         infos = [ref] + [i for i in infos if i is not ref]
         say(f"0/7 Lining up {len(srcs)} nights on their stars")
@@ -1054,7 +1117,7 @@ def main():
         lp_infos = [i for i in infos if is_lp(i)]
         bb_infos = [i for i in infos if not is_lp(i)]
         if mixed and not (lp_infos and bb_infos):
-            mixed = False
+            mixed = gas = False
             note("WARNING: every stack of one filter was left out above, so there is nothing to blend. "
                  "Processing the rest on its own.")
 
@@ -1146,7 +1209,17 @@ def main():
             S.run(f"{prefix}color_fallback", [f"load {prefix}02_bge", f"save {out}"])
         return out, ok, cw, ch, trim
 
-    if mixed:
+    if mixed and not gas:
+        # The LP stack is processed exactly like a single LP stack (same SPCC, same everything); the LP-off
+        # stack is calibrated with broadband SPCC only to read its star colors. Same trim keeps them lined up.
+        lp_color, color_ok, cw, ch, trim = prepare_group("lp_", lp_infos, " (LP)", PRESETS["nebula"]["spcc_filter"])
+        bb_color, bb_ok, _w, _h, _t = prepare_group("bb_", bb_infos, " (LP-off)", PRESETS["galaxy"]["spcc_filter"],
+                                                    trim)
+        if not bb_ok:
+            note("WARNING: the LP-off image's SPCC failed, so its star colors are only roughly balanced.")
+        say("3/7 Giving the stars their LP-off colors")
+        cw, ch = transfer_star_colors(S, wd, lp_color, bb_color, note)
+    elif mixed:
         bb_color, color_ok, cw, ch, trim = prepare_group("bb_", bb_infos, " (LP-off)", PRESETS["galaxy"]["spcc_filter"])
         # The LP stack needs no SPCC of its own: its colors are matched to the LP-off stars in the blend.
         # Same trim as the LP-off image, so the two stay lined up pixel for pixel.

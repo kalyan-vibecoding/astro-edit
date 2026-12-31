@@ -3,7 +3,7 @@
 # 1. Pick every stacked FITS of one target in one go (Command-click): any nights, any sub exposure,
 #    LP on or off, EQ or Alt-Az. The flow sorts them by filter and lines them all up itself.
 # 2. Only for a burned-out bright core (like M42): optionally pick one extra short-exposure stack, or press No.
-# 3. Say what you shot. With LP and LP-off stacks together, pick a gentle blend or an average like before.
+# 3. Say what you shot. With LP and LP-off stacks together, pick LP picture with true star colors, or an average.
 # 4. Pick normal or strong noise cleanup. It runs Siril, then opens the results folder.
 
 cd "$(dirname "$0")"
@@ -34,7 +34,7 @@ case "$CHOICE" in
   *) PRESET=auto ;;
 esac
 
-# LP and LP-off stacks together: blend them (LP adds the glowing gas) or average them like older versions
+# LP and LP-off stacks together: LP picture with LP-off star colors, or an average like older versions
 NLP=0
 for f in "${FILES[@]}"; do [[ "${f:t:u}" == *_LP_* ]] && NLP=$((NLP + 1)); done
 MIXED=0
@@ -43,8 +43,8 @@ BLEND=auto
 if [ $MIXED -eq 1 ]; then
   HOW=$(osascript -e 'button returned of (display dialog "You picked LP and LP-off stacks together.
 
-Gentle blend: natural LP-off colors and stars, with some of the LP red and teal gas added. Bright cores and bright stars stay as LP-off.
-Average: all stacks averaged into one, like older versions of Seestar Flow." buttons {"Average", "Gentle blend"} default button "Gentle blend" with title "Seestar Flow")') || exit 0
+LP picture, true star colors: the picture comes from your LP stacks, processed just like an LP-only run, and the stars get their natural colors from the LP-off stacks.
+Average: all stacks averaged into one, like older versions of Seestar Flow." buttons {"Average", "LP picture, true star colors"} default button "LP picture, true star colors" with title "Seestar Flow")') || exit 0
   [ "$HOW" = "Average" ] && BLEND=off
 fi
 
@@ -71,7 +71,7 @@ fi
 FIRST="${FILES[1]}"
 STEM="${FIRST:t:r}"
 if [ $MIXED -eq 1 ] && [ "$BLEND" = "auto" ]; then
-  OUTDIR="${FIRST:h}/${STEM}_lp_color_blend_siril_flow"
+  OUTDIR="${FIRST:h}/${STEM}_lp_star_color_siril_flow"
 elif [ ${#FILES[@]} -gt 1 ]; then
   OUTDIR="${FIRST:h}/${STEM}_${#FILES[@]}nights_siril_flow"
 else
