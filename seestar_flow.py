@@ -130,6 +130,8 @@ STRONG_DENOISE = {
 }
 DENOISE_PROTECT = (0.80, 0.95)  # fractions of the image's clipping level: above 0.95 the un-denoised data is kept
                                 # (saturated star cores), fading in from 0.80. Never reaches the sky or the nebula.
+CHROMA_NR_SIGMA = 2.0           # LP plus LP-off star-color runs only: color-noise cleanup on the starless image,
+                                # blur radius of the color only (0 = off)
 GHS_D_PROBES = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 7.0, 8.0, 9.0, 10.0]
 
 MAC_SIRIL_CLI = [
@@ -888,6 +890,10 @@ STAR_HP_SIGMA = 8               # star colors: high-pass scale (pixels) that kee
 STAR_SMOOTH = 1.5               # star colors: light blur so each star's color is read from its whole profile
 STAR_MASK_SIGMA = 5             # star colors: stars brighter than this many noise sigmas get LP-off color
 STAR_CHROMA_LIMIT = 3.0         # star colors: a channel can be at most this many times the star's average
+STAR_HALO_SIGMA = 60            # star halos: reach (pixels) of the gray zone around big saturated stars
+STAR_HALO_WIDE = 150            # star halos: the glow is what stands above a blur this wide (nebula and sky stay)
+STAR_HALO_AREA = 100            # star halos: a star with this many saturated pixels gets a full gray zone at its
+                                # center; bigger stars get wider zones, small saturated stars almost none
 
 
 def transfer_star_colors(S, wd, lp_name, bb_name, note):
@@ -930,12 +936,37 @@ def transfer_star_colors(S, wd, lp_name, bb_name, note):
             f'pm "min({lim},max({1 / lim:.4f},($bb{c}_h$+{eps:.6g})/($sc_bbL$+{eps:.6g})))" -nosum', f"save sc_c{c}",
             f'pm "min(1,max(0,$lp{c}$ + $sc_mask$*($sc_lpL$*$sc_c{c}$ - $lp{c}_r$)))" -nosum', f"save sc_o{c}",
         ]
-    lines += ["rgbcomp sc_oR sc_oG sc_oB -out=03_color -nosum",
-              "load 03_color", "icc_assign working", "save 03_color"]    # pixel math output has no color profile
+    lines += ["rgbcomp sc_oR sc_oG sc_oB -out=sc_col -nosum"]
     S.run("sc_blend", lines)
+
+    # Wide halos around big saturated stars (Alnitak): the LP filter tints them teal, and the LP-off halo is a
+    # blue scatter glow, so neither is the star's real color. Their wide glow is turned gray (same brightness),
+    # out to a distance that grows with the star's size. The star itself keeps its LP-off color.
+    lp_max = 0.0
+    for n in ("lpR", "lpG", "lpB"):
+        pth = os.path.join(wd, n + ".fit")
+        h_, off = read_fits_header(pth)
+        lp_max = max(lp_max, max(read_plane(pth, h_, off, 0)[2]))
+    zg = 2 * math.pi * STAR_HALO_SIGMA ** 2 / STAR_HALO_AREA
+    hl = [f'pm "iif(max(max($lpR$,$lpG$),$lpB$)>{0.8 * lp_max:.6g},1,0)" -nosum',
+          f"gauss {fmt(STAR_HALO_SIGMA)}", "save sc_sat", f'pm "min(1,{zg:.6g}*$sc_sat$)" -nosum', "save sc_z"]
+    for c in "RGB":
+        hl += [f"load sc_o{c}", f"gauss {fmt(STAR_HALO_WIDE)}", f"save sc_w{c}",
+               f'pm "max(0,$sc_o{c}$-$sc_w{c}$)" -nosum', f"save sc_v{c}"]
+    hl += ['pm "($sc_vR$+$sc_vG$+$sc_vB$)/3" -nosum', "save sc_vL"]
+    for c in "RGB":
+        hl += [f'pm "min(1,max(0,$sc_o{c}$ + $sc_z$*(1-$sc_mask$)*($sc_vL$-$sc_v{c}$)))" -nosum', f"save sc_f{c}"]
+    hl += ["rgbcomp sc_fR sc_fG sc_fB -out=03_color -nosum",
+           "load 03_color", "icc_assign working", "save 03_color"]    # pixel math output has no color profile
+    S.run("sc_halo", hl)
+    zv = _plane_sample(wd, "sc_z", stride)
+    nz = sum(1 for v in zv if v > 0.5) * stride
     nmask = sum(1 for v in _plane_sample(wd, "sc_mask", stride) if v > 0.5) * stride
     note(f"Star colors: about {nmask} star pixels take their color from the LP-off image (SPCC broadband). "
          "Their brightness and shape, and everything that isn't a star, stay exactly as in the LP image.")
+    if nz:
+        note(f"Star halos: the wide glow around the biggest saturated stars turned gray (about {nz} pixels), "
+             "so it has no teal or blue tint")
     return cw, chh
 
 
@@ -970,7 +1001,9 @@ def main():
     ap.add_argument("--outdir", help="output folder (default: <input name>_siril_flow next to the input)")
     ap.add_argument("--siril", help="path to siril-cli (found automatically on a Mac)")
     ap.add_argument("--sensor", help=f"SPCC sensor name (default from the FITS INSTRUME, else '{DEFAULT_SENSOR}')")
-    ap.add_argument("--graxpert", default="auto", help="'auto', 'off', or the path to the GraXpert executable")
+    ap.add_argument("--graxpert", default="auto",
+                    help="'auto' uses GraXpert when installed (except in an LP plus LP-off star-color run, which uses "
+                         "Siril's tools like an LP-only run), 'on' always, 'off' never, or the GraXpert path")
     ap.add_argument("--starnet", default="auto",
                     help="'auto' uses StarNet if its path is set in Siril Preferences, 'off', or a path to set it")
     ap.add_argument("--deconv", action="store_true", help="add a mild Richardson-Lucy deconvolution (sharpening)")
@@ -1068,8 +1101,11 @@ def main():
     if not siril_exe:
         raise FlowError("siril-cli not found. Install Siril 1.4 in /Applications, or pass --siril /path/to/siril-cli")
     gx = None
+    gx_skipped = False
     if args.graxpert != "off":
-        gx = find_exe(None if args.graxpert == "auto" else args.graxpert, MAC_GRAXPERT, ["GraXpert", "graxpert"])
+        gx = find_exe(None if args.graxpert in ("auto", "on") else args.graxpert, MAC_GRAXPERT, ["GraXpert", "graxpert"])
+        if gx and args.graxpert == "auto" and mixed and not gas:
+            gx, gx_skipped = None, True
 
     S = Siril(siril_exe, wd, logdir)
     report = []
@@ -1085,6 +1121,10 @@ def main():
     else:
         label = P["label"]
     say(f"Seestar Flow: {name}  |  preset: {label}  |  sensor: {sensor}")
+    if gx_skipped:
+        note("GraXpert is installed but not used in this LP plus LP-off run: Siril's gradient removal and noise "
+             "reduction keep faint dust, fine detail and faint stars better when the nebula fills the frame "
+             "(--graxpert on uses GraXpert anyway). Single-stack runs still use GraXpert.")
     if mixed:
         def total(group):
             t = [i["total"] for i in group]
@@ -1311,6 +1351,18 @@ def main():
     # 6. Stretch ---------------------------------------------------------------------------------------
     say("6/7 Stretching, background and saturation")
     base = "05_starless" if use_starnet else "04_linear"
+    if use_starnet and mixed and not gas and args.denoise != "off" and CHROMA_NR_SIGMA > 0:
+        # color noise: keep each pixel's brightness, blur only its color a little, so the sky has no colored
+        # speckles. Done on the starless image, so star colors are not touched.
+        cl = [f"load {base}", "split cn_r cn_g cn_b", 'pm "($cn_r$+$cn_g$+$cn_b$)/3" -nosum', "save cn_l"]
+        for c in "rgb":
+            cl += [f'pm "$cn_{c}$-$cn_l$" -nosum', f"gauss {fmt(CHROMA_NR_SIGMA)}", f"save cn_d{c}",
+                   f'pm "max(0,$cn_l$+$cn_d{c}$)" -nosum', f"save cn_o{c}"]
+        cl += ["rgbcomp cn_or cn_og cn_ob -out=05_cnr -nosum", "load 05_cnr", "icc_assign working", "save 05_cnr"]
+        S.run("chroma_nr", cl)
+        base = "05_cnr"
+        note(f"Color noise: colors blurred over {fmt(CHROMA_NR_SIGMA)} px on the starless image (brightness and "
+             "detail kept), so the background has no colored speckles")
     # remove the sky pedestal first, so the stretch works on the faint signal and not on the offset
     _, slog = S.run("stats_linear", [f"load {base}", "stat", "load 04_linear", "stat", "load 04_pre", "stat"])
     sts = parse_stats(slog)
