@@ -422,6 +422,46 @@ def is_lp(info):
     return "LP" in str(info.get("filter") or "").upper()
 
 
+# Galaxies people shoot with a Seestar. With LP and LP-off stacks of one of these, only the LP-off stacks are used:
+# the LP filter dims a galaxy's starlight and tints it, so it shouldn't make the picture.
+GALAXY_NAMES = {
+    "M31", "M32", "M33", "M49", "M51", "M58", "M59", "M60", "M61", "M63", "M64", "M65", "M66", "M74", "M77", "M81",
+    "M82", "M83", "M84", "M85", "M86", "M87", "M88", "M89", "M90", "M91", "M94", "M95", "M96", "M98", "M99", "M100",
+    "M101", "M102", "M104", "M105", "M106", "M108", "M109", "M110",
+    "NGC224", "NGC598", "NGC253", "NGC891", "NGC2403", "NGC4565", "NGC4631", "NGC7331", "NGC7479", "NGC772",
+    "NGC5128", "NGC4038", "NGC4039", "NGC3628", "NGC2903", "NGC4216", "NGC5907", "NGC6946", "NGC300", "NGC55",
+    "IC342", "NGC147", "NGC185", "NGC205", "NGC4414", "NGC1300", "NGC1365",
+}
+
+
+def is_galaxy_target(*names):
+    for n in names:
+        key = re.sub(r"[^A-Z0-9]", "", str(n or "").upper())
+        key = re.sub(r"^MESSIER", "M", key)
+        if key in GALAXY_NAMES:
+            return True
+        if re.search(r"ANDROMEDA|TRIANGULUM|WHIRLPOOL|PINWHEEL|SOMBRERO|BODE|CIGARGALAXY|GALAXY", key):
+            return True
+    return False
+
+
+def same_data(a, b):
+    """True when two stacks are the same data saved twice (the Seestar app can save a session's stack more than
+    once): same size, frames, sub length and filter, and pixel for pixel almost the same."""
+    if (a["frames"], a["exp"], a["filter"]) != (b["frames"], b["exp"], b["filter"]):
+        return False
+    ha, oa = read_fits_header(a["path"])
+    hb, ob = read_fits_header(b["path"])
+    if (ha.get("NAXIS1"), ha.get("NAXIS2")) != (hb.get("NAXIS1"), hb.get("NAXIS2")):
+        return False
+    plane = 1 if int(ha.get("NAXIS", 2)) == 3 else 0
+    pa = read_plane(a["path"], ha, oa, plane)[2][::11]
+    pb = read_plane(b["path"], hb, ob, plane)[2][::11]
+    noise = 1.4826 * _median([abs(pa[i] - pa[i + 1]) for i in range(0, len(pa) - 1, 2)]) / 1.414
+    diff = 1.4826 * _median([abs(x - y) for x, y in zip(pa, pb)])
+    return noise > 0 and diff < 0.3 * noise
+
+
 def describe(info):
     bits = [f"{info['frames']} frames ({info['frames_from']})" if info["frames"] else "frame count unknown"]
     if info["exp"]:
@@ -1050,8 +1090,30 @@ def main():
 
     # Sort the files by filter: LP (dual-band) stacks and broadband (LP off / IR-cut) stacks.
     infos = [stack_info(p) for p in srcs]
+    early = []                            # notes for the report, said once the run has started
+    dups = []
+    for k, i in enumerate(infos):
+        if any(same_data(j, i) for j in infos[:k] if j not in dups):
+            dups.append(i)
+    for i in dups:
+        early.append(f"Left out {i['name']}: it is the same data as another file you picked (saved twice by the "
+                     "Seestar app), and counting it twice would add no detail.")
+    infos = [i for i in infos if i not in dups]
+    srcs = [i["path"] for i in infos]
     lp_infos = [i for i in infos if is_lp(i)]
     bb_infos = [i for i in infos if not is_lp(i)]
+    hdr0, _ = read_fits_header(srcs[0])
+    galaxy = args.preset == "galaxy" or (args.preset == "auto" and is_galaxy_target(
+        hdr0.get("OBJECT"), *[i["target"] for i in infos]))
+    dropped_lp = False
+    if lp_infos and bb_infos and galaxy and args.blend != "off":
+        dropped_lp = True
+        for i in lp_infos:
+            early.append(f"Left out {i['name']}: its filter is LP, and a galaxy is made from LP-off stacks only, "
+                         "because the LP filter dims and tints a galaxy's starlight (--blend off averages it in anyway).")
+        infos = bb_infos
+        srcs = [i["path"] for i in infos]
+        lp_infos = []
     mixed = bool(lp_infos) and bool(bb_infos) and args.blend != "off"
     gas = mixed and args.blend == "gas"
     if mixed:
@@ -1064,7 +1126,7 @@ def main():
     filt = (infos[0]["filter"] or str(hdr.get("FILTER", ""))).upper()
     preset_name = args.preset
     if preset_name == "auto":
-        preset_name = "nebula" if (lp_infos or "LP" in filt) else "galaxy"
+        preset_name = "galaxy" if dropped_lp else "nebula" if (lp_infos or "LP" in filt) else "galaxy"
     P = dict(PRESETS[preset_name])
     if args.saturation is not None:
         P["saturation"] = args.saturation
@@ -1129,6 +1191,8 @@ def main():
     else:
         label = P["label"]
     say(f"Seestar Flow: {name}  |  preset: {label}  |  sensor: {sensor}")
+    for line in early:
+        note(line)
     if gx_skipped:
         note("Gradient: Siril's gradient removal in this LP plus LP-off run, because GraXpert's AI can take faint "
              "dust for background when the nebula fills the frame. GraXpert still does the noise reduction "

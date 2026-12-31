@@ -16,6 +16,9 @@ python3 seestar_flow.py ~/Desktop/Stacked_M42.fit --preset nebula --sensor "ZWO 
 
 ## What's new (Dec 31)
 
+- **Galaxies with an LP stack mixed in.** When the target is a known galaxy (M31, M33, M51, M81, M101 and other common ones, read from the file name or the FITS OBJECT), LP stacks are left out and the galaxy is made from the LP-off stacks with the galaxy preset. The Terminal says which files were left out. `--blend off` averages them in anyway.
+- **The same stack picked twice.** The Seestar app can save one session's stack more than once. When two files have the same frame count, sub length and filter and the same pixels, the second is left out, so it doesn't count twice.
+
 - **Cleaner LP plus LP-off runs.** They now use Siril's gradient removal and noise reduction like an LP-only run, turn the teal or blue glow around big bright stars gray, and clean colored speckles from the sky. Runs with one filter are unchanged.
 
 - **LP picture, true star colors.** When you pick LP and LP-off stacks together, the default now keeps the picture from your LP stacks, processed exactly like an LP-only run, and gives only the stars their natural colors from the LP-off stacks. The Dec 30 blend added a boosted copy of the LP light to the LP-off image, which made the red too strong, the image grainy and bright stars harsh. It is still there as `--blend gas` for testing, but it is no longer offered in the launcher.
@@ -170,7 +173,7 @@ None of these extra steps run for single-stack, several-night or Average runs, s
 
 - **LP picture, true star colors** for emission nebulae shot mostly with LP, such as the Horsehead and Flame, the Soul, the Rosette, the California Nebula or the Heart. The result looks like your LP-only run, with blue-white and orange stars instead of teal ones. Even 20 to 30 minutes of LP-off is enough for star colors.
 - **Average** when the LP-off nights carry most of the picture, for example M42 shot mostly without LP, or when you'd like to compare with older results.
-- Galaxies, star clusters and reflection nebulae need no LP stacks at all, so the question doesn't come up for them.
+- Galaxies, star clusters and reflection nebulae need no LP stacks at all. If you pick an LP stack of a known galaxy together with LP-off stacks, the flow leaves the LP stack out by itself.
 
 More LP nights make the nebula smoother. More LP-off nights only improve star colors, and a little goes a long way. Thin diagonal streaks across the sky (walking noise) come from the capture, when the frames drift slowly in one direction. Noise reduction can hide them only partly. If your Seestar app offers dithering, turn it on, and combine more nights.
 
