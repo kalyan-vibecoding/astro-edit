@@ -156,10 +156,10 @@ The Seestar LP filter passes mainly two narrow colors of glowing gas: H-alpha (r
 **LP picture, true star colors** (the default):
 
 1. All stacks are lined up on the longest LP night and cropped together, as above. Then the LP nights are combined into one image and the LP-off nights into another.
-2. The LP image goes through the same steps as an LP-only run: trim, gradient removal and SPCC with the Seestar LP filter curve. The nebula, its noise, its sharpness and the star shapes come only from here. In this mode the flow uses Siril's own gradient removal and noise reduction even when GraXpert is installed, because GraXpert's AI can take faint dust for background, soften fine detail and fade faint stars when the nebula fills the frame. Add `--graxpert on` to use GraXpert anyway.
+2. The LP image goes through the same steps as an LP-only run: trim, gradient removal and SPCC with the Seestar LP filter curve. The nebula, its noise, its sharpness and the star shapes come only from here. In this mode the flow uses Siril's own gradient removal even when GraXpert is installed, because GraXpert's AI can take faint dust for background when the nebula fills the frame. GraXpert, when installed, still does the noise reduction, which also hides diagonal streaks (walking noise) far better than Siril's. Add `--graxpert on` to use GraXpert for both.
 3. The LP-off image gets the same trim, gradient removal and SPCC with the broadband filter curve. It is used for one thing: the color of each star.
-4. For each star, the flow takes the LP image's own star light (the star minus the smooth nebula under it) and puts it back with the same brightness, but with the LP-off star's color balance. Pixels that are not stars are not touched.
-5. Around the biggest saturated stars, such as Alnitak, the wide glow is turned gray at the same brightness. Through the LP filter that glow is teal, and through LP-off it is a blue scatter glow, so neither is the star's real color.
+4. For each star, the flow takes the LP image's own star light (the star minus the smooth nebula under it) and puts it back with the same brightness, but with the LP-off star's color balance. A star counts only where it shows as a point of light in both images, so noise or streaks in one of them are never taken for stars. Pixels that are not stars are not touched.
+5. Around the biggest saturated stars, such as Alnitak, the star and its wide glow are turned gray at the same brightness. Through the LP filter that glow is teal, and through LP-off it is a blue scatter glow, so neither is the star's real color.
 6. Then noise reduction, StarNet, stretch and exports run as usual. With StarNet, the starless image also gets a light color-noise cleanup (only the color is blurred, over 2 px), so the sky has no colored speckles.
 
 None of these extra steps run for single-stack, several-night or Average runs, so nebulae and galaxies shot with one filter process exactly as before.
@@ -172,7 +172,7 @@ None of these extra steps run for single-stack, several-night or Average runs, s
 - **Average** when the LP-off nights carry most of the picture, for example M42 shot mostly without LP, or when you'd like to compare with older results.
 - Galaxies, star clusters and reflection nebulae need no LP stacks at all, so the question doesn't come up for them.
 
-More LP nights make the nebula smoother. More LP-off nights only improve star colors, and a little goes a long way.
+More LP nights make the nebula smoother. More LP-off nights only improve star colors, and a little goes a long way. Thin diagonal streaks across the sky (walking noise) come from the capture, when the frames drift slowly in one direction. Noise reduction can hide them only partly. If your Seestar app offers dithering, turn it on, and combine more nights.
 
 If one kind of night was shot in Alt-Az and the other in EQ, the frames are turned against each other and the picture is cropped to the shared area. Shooting every night in EQ with the same framing keeps the full frame.
 

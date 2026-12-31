@@ -915,16 +915,21 @@ def transfer_star_colors(S, wd, lp_name, bb_name, note):
         # _r: sharp star light (put back exactly), _h: lightly blurred (to read colors from)
         lines += [f"load {n}", f"gauss {fmt(STAR_HP_SIGMA)}", f"save {n}_s",
                   f'pm "max(0,${n}$-${n}_s$)" -nosum', f"save {n}_r", f"gauss {fmt(STAR_SMOOTH)}", f"save {n}_h"]
+        if n in ("bbG", "lpG"):
+            # the same without the cut at zero, only to measure the noise (the cut would hide half of it)
+            lines += [f'pm "${n}$-${n}_s$" -nosum', f"gauss {fmt(STAR_SMOOTH)}", f"save {n}_hs"]
     S.run("sc_highpass", lines)
     stride = 5
     sig = {}
-    for n in ("bbG", "lpR", "lpG", "lpB"):
-        v = _plane_sample(wd, n + "_h", stride)
+    for n in ("bbG", "lpG"):
+        v = _plane_sample(wd, n + "_hs", stride)
         sig[n] = _mad_sigma(v)[0] or 1e-6
     eps = 3 * sig["bbG"]
     lines = [
-        # where the stars are, from the LP-off image, with a soft edge
-        f'pm "iif($bbG_h$>{STAR_MASK_SIGMA * sig["bbG"]:.6g},1,0)" -nosum', "gauss 2", "save sc_m0",
+        # where the stars are: a point of light in both images (noise and streaks show in one image only),
+        # with a soft edge
+        f'pm "iif($bbG_h$>{STAR_MASK_SIGMA * sig["bbG"]:.6g}, iif($lpG_h$>{STAR_MASK_SIGMA * sig["lpG"]:.6g},1,0), 0)"'
+        ' -nosum', "gauss 2", "save sc_m0",
         'pm "min(1,3*$sc_m0$)" -nosum', "save sc_mask",
         'pm "($bbR_h$+$bbG_h$+$bbB_h$)/3" -nosum', "save sc_bbL",
         'pm "($lpR_r$+$lpG_r$+$lpB_r$)/3" -nosum', "save sc_lpL",
@@ -941,7 +946,7 @@ def transfer_star_colors(S, wd, lp_name, bb_name, note):
 
     # Wide halos around big saturated stars (Alnitak): the LP filter tints them teal, and the LP-off halo is a
     # blue scatter glow, so neither is the star's real color. Their wide glow is turned gray (same brightness),
-    # out to a distance that grows with the star's size. The star itself keeps its LP-off color.
+    # out to a distance that grows with the star's size. Smaller stars keep their LP-off color.
     lp_max = 0.0
     for n in ("lpR", "lpG", "lpB"):
         pth = os.path.join(wd, n + ".fit")
@@ -955,7 +960,9 @@ def transfer_star_colors(S, wd, lp_name, bb_name, note):
                f'pm "max(0,$sc_o{c}$-$sc_w{c}$)" -nosum', f"save sc_v{c}"]
     hl += ['pm "($sc_vR$+$sc_vG$+$sc_vB$)/3" -nosum', "save sc_vL"]
     for c in "RGB":
-        hl += [f'pm "min(1,max(0,$sc_o{c}$ + $sc_z$*(1-$sc_mask$)*($sc_vL$-$sc_v{c}$)))" -nosum', f"save sc_f{c}"]
+        # inside the zone the whole glow turns gray, the star's own disc included: its LP-off color there is the
+        # blue scatter glow, not the star. The saturated core is white anyway.
+        hl += [f'pm "min(1,max(0,$sc_o{c}$ + $sc_z$*($sc_vL$-$sc_v{c}$)))" -nosum', f"save sc_f{c}"]
     hl += ["rgbcomp sc_fR sc_fG sc_fB -out=03_color -nosum",
            "load 03_color", "icc_assign working", "save 03_color"]    # pixel math output has no color profile
     S.run("sc_halo", hl)
@@ -1104,8 +1111,9 @@ def main():
     gx_skipped = False
     if args.graxpert != "off":
         gx = find_exe(None if args.graxpert in ("auto", "on") else args.graxpert, MAC_GRAXPERT, ["GraXpert", "graxpert"])
-        if gx and args.graxpert == "auto" and mixed and not gas:
-            gx, gx_skipped = None, True
+    gx_bge = gx                     # GraXpert for the gradient; gx alone is used for noise reduction
+    if gx and args.graxpert == "auto" and mixed and not gas:
+        gx_bge, gx_skipped = None, True
 
     S = Siril(siril_exe, wd, logdir)
     report = []
@@ -1122,9 +1130,9 @@ def main():
         label = P["label"]
     say(f"Seestar Flow: {name}  |  preset: {label}  |  sensor: {sensor}")
     if gx_skipped:
-        note("GraXpert is installed but not used in this LP plus LP-off run: Siril's gradient removal and noise "
-             "reduction keep faint dust, fine detail and faint stars better when the nebula fills the frame "
-             "(--graxpert on uses GraXpert anyway). Single-stack runs still use GraXpert.")
+        note("Gradient: Siril's gradient removal in this LP plus LP-off run, because GraXpert's AI can take faint "
+             "dust for background when the nebula fills the frame. GraXpert still does the noise reduction "
+             "(--graxpert on uses it for both). Single-stack runs are unchanged.")
     if mixed:
         def total(group):
             t = [i["total"] for i in group]
@@ -1208,8 +1216,8 @@ def main():
         # 2. Background extraction --------------------------------------------------------------------
         say(f"2/7 Removing the light-pollution gradient{tag}")
         bge_name = None
-        if gx:
-            bge_name = run_graxpert(gx, os.path.join(wd, f"{prefix}01_crop.fit"), os.path.join(wd, f"{prefix}02_bge_gx"),
+        if gx_bge:
+            bge_name = run_graxpert(gx_bge, os.path.join(wd, f"{prefix}01_crop.fit"), os.path.join(wd, f"{prefix}02_bge_gx"),
                                     ["-cmd", "background-extraction", "-correction", "Subtraction",
                                      "-smoothing", fmt(P["graxpert_smoothing"])], logdir, f"{prefix}background")
             if bge_name:
